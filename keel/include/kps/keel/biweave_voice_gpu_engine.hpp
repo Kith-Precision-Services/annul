@@ -336,12 +336,13 @@ class BiweaveVoiceGpuEngine {
       warm_stream = make_empty_codec_stream();
     }
 
-    // 2. Split into breaths (exact breath.rs parity)
+    // 2. Apply reading rules (`read.rs`) and split into breaths (exact `breath.rs` parity)
+    const std::string spoken_text = normalize_voice_reading(req.input, req.language);
     std::vector<VoiceBreath> breath_list;
     if (req.split_breaths) {
-      breath_list = split_voice_breaths(req.input);
+      breath_list = split_voice_breaths(spoken_text);
     } else {
-      std::string trimmed = detail::trim_str(req.input);
+      std::string trimmed = detail::trim_str(spoken_text);
       if (!trimmed.empty()) breath_list.push_back(VoiceBreath{std::move(trimmed), 0.0});
     }
     if (breath_list.empty()) {

@@ -112,6 +112,16 @@ void test_edges_and_even() {
   std::cout << "[PASS] VoiceEdges & VoiceEven\n";
 }
 
+void test_reading_rules() {
+  assert(normalize_voice_reading("$19.99 on January 2, 2027") ==
+         "nineteen dollars and ninety-nine cents on January second, twenty twenty-seven");
+  assert(normalize_voice_reading("$1.2M for Biweave on 2027-01-02") ==
+         "one point two million dollars for by-weave on January second, twenty twenty-seven");
+  assert(normalize_voice_reading("We shipped 1,000,007 frames.") ==
+         "We shipped one million and seven frames.");
+  std::cout << "[PASS] normalize_voice_reading (money, dates, comma numbers, Biweave name)\n";
+}
+
 void test_voice_file_sha256_and_tamper() {
   // Construct a synthetic valid biweave.voice.v1 safetensors file in memory and verify SHA + tamper refusal.
   std::vector<float> speaker(kVoiceSpeakerDim, 0.25f);
@@ -191,6 +201,7 @@ int main(int argc, char** argv) {
     test_bright_high_shelf();
     test_breaths_and_bounds();
     test_edges_and_even();
+    test_reading_rules();
     test_voice_file_sha256_and_tamper();
     std::cout << "[ALL PASS] annul_biweave_voice_gpu_test unit suite\n";
     return 0;

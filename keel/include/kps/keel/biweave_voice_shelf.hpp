@@ -657,6 +657,336 @@ struct VoiceBounds {
 };
 
 // ---------------------------------------------------------------------------
+// 2b. English Reading Rules (`read.rs` parity: names, money, dates, fractions,
+//     comma numbers) — zero regex/external deps, pure C++20.
+// ---------------------------------------------------------------------------
+
+namespace reading_detail {
+
+inline std::string cardinal(uint64_t n) {
+  static constexpr std::array<const char*, 20> kOnes = {
+      "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+      "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+      "seventeen", "eighteen", "nineteen"};
+  static constexpr std::array<const char*, 10> kTens = {
+      "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"};
+  auto join_rest = [&](const std::string& head, uint64_t rest) -> std::string {
+    if (rest == 0u) return head;
+    if (n >= 1000u && rest <= 99u) return head + " and " + cardinal(rest);
+    return head + " " + cardinal(rest);
+  };
+  if (n < 20u) return kOnes[n];
+  if (n < 100u) {
+    return (n % 10u == 0u) ? std::string(kTens[n / 10u])
+                           : (std::string(kTens[n / 10u]) + "-" + kOnes[n % 10u]);
+  }
+  if (n < 1000u) return join_rest(cardinal(n / 100u) + " hundred", n % 100u);
+  if (n < 1000000u) return join_rest(cardinal(n / 1000u) + " thousand", n % 1000u);
+  if (n < 1000000000u) return join_rest(cardinal(n / 1000000u) + " million", n % 1000000u);
+  if (n < 1000000000000ull) return join_rest(cardinal(n / 1000000000u) + " billion", n % 1000000000u);
+  return join_rest(cardinal(n / 1000000000000ull) + " trillion", n % 1000000000000ull);
+}
+
+inline std::string ordinal(uint64_t n) {
+  std::string c = cardinal(n);
+  size_t at = c.find_last_of(" -");
+  at = (at == std::string::npos) ? 0u : (at + 1u);
+  std::string head = c.substr(0u, at);
+  std::string last = c.substr(at);
+  if (last == "one") last = "first";
+  else if (last == "two") last = "second";
+  else if (last == "three") last = "third";
+  else if (last == "five") last = "fifth";
+  else if (last == "eight") last = "eighth";
+  else if (last == "nine") last = "ninth";
+  else if (last == "twelve") last = "twelfth";
+  else if (!last.empty() && last.back() == 'y') { last.pop_back(); last += "ieth"; }
+  else last += "th";
+  return head + last;
+}
+
+inline std::string year_words(uint64_t y) {
+  static constexpr std::array<const char*, 10> kOnes = {
+      "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"};
+  const uint64_t c = y / 100u, r = y % 100u;
+  if (r == 0u && (y % 1000u) == 0u) return cardinal(y);
+  if (c == 20u && r >= 1u && r <= 9u) return std::string("two thousand ") + kOnes[r];
+  if (r == 0u) return cardinal(c) + " hundred";
+  if (r <= 9u) return cardinal(c) + " oh " + kOnes[r];
+  return cardinal(c) + " " + cardinal(r);
+}
+
+inline std::optional<std::string> number_words(std::string_view s) {
+  static constexpr std::array<const char*, 10> kDig = {
+      "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"};
+  const size_t dot = s.find('.');
+  const std::string_view whole_sv = (dot == std::string_view::npos) ? s : s.substr(0u, dot);
+  uint64_t whole = 0u;
+  bool any_digit = false;
+  for (char ch : whole_sv) {
+    if (ch == ',') continue;
+    if (ch < '0' || ch > '9') return std::nullopt;
+    any_digit = true;
+    if (whole > 100000000000000ull) return std::nullopt;
+    whole = whole * 10u + static_cast<uint64_t>(ch - '0');
+  }
+  if (!any_digit) return std::nullopt;
+  std::string out = cardinal(whole);
+  if (dot != std::string_view::npos) {
+    out += " point";
+    for (size_t i = dot + 1u; i < s.size(); ++i) {
+      if (s[i] >= '0' && s[i] <= '9') {
+        out.push_back(' ');
+        out += kDig[static_cast<size_t>(s[i] - '0')];
+      }
+    }
+  }
+  return out;
+}
+
+inline bool is_word_ch(char c) noexcept {
+  return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+inline std::string apply_names(std::string_view t) {
+  std::string out;
+  out.reserve(t.size() + 16u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    if (std::isalpha(static_cast<unsigned char>(t[i]))) {
+      size_t j = i;
+      while (j < t.size() && (std::isalnum(static_cast<unsigned char>(t[j])) || t[j] == '\'')) ++j;
+      const std::string_view tok = t.substr(i, j - i);
+      std::string_view stem = tok;
+      std::string_view tail;
+      if (tok.size() >= 2u && tok.substr(tok.size() - 2u) == "'s") {
+        stem = tok.substr(0u, tok.size() - 2u);
+        tail = "'s";
+      }
+      std::string low;
+      for (unsigned char c : stem) low.push_back(static_cast<char>(std::tolower(c)));
+      if (low == "biweave") {
+        out += "by-weave";
+        out.append(tail);
+      } else {
+        out.append(tok);
+      }
+      i = j;
+    } else {
+      out.push_back(t[i++]);
+    }
+  }
+  return out;
+}
+
+inline std::string apply_money(std::string_view t) {
+  std::string out;
+  out.reserve(t.size() + 32u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    std::string_view sym;
+    const char *one = nullptr, *many = nullptr, *sm1 = nullptr, *sm = nullptr;
+    if (t[i] == '$') {
+      sym = "$"; one = "dollar"; many = "dollars"; sm1 = "cent"; sm = "cents";
+    } else if (i + 2u < t.size() && static_cast<uint8_t>(t[i]) == 0xE2u &&
+               static_cast<uint8_t>(t[i + 1u]) == 0x82u && static_cast<uint8_t>(t[i + 2u]) == 0xACu) {
+      sym = t.substr(i, 3u); one = "euro"; many = "euros"; sm1 = "cent"; sm = "cents";
+    } else if (i + 1u < t.size() && static_cast<uint8_t>(t[i]) == 0xC2u &&
+               static_cast<uint8_t>(t[i + 1u]) == 0xA3u) {
+      sym = t.substr(i, 2u); one = "pound"; many = "pounds"; sm1 = "penny"; sm = "pence";
+    }
+    if (!sym.empty()) {
+      size_t p = i + sym.size();
+      if (p < t.size() && t[p] == ' ') ++p;
+      size_t num_start = p;
+      while (p < t.size() && (std::isdigit(static_cast<unsigned char>(t[p])) || t[p] == ',' || t[p] == '.')) ++p;
+      // Don't swallow trailing sentence period.
+      while (p > num_start && (t[p - 1u] == '.' || t[p - 1u] == ',')) --p;
+      if (p > num_start && std::isdigit(static_cast<unsigned char>(t[num_start]))) {
+        const std::string_view num_sv = t.substr(num_start, p - num_start);
+        size_t q = p;
+        if (q < t.size() && t[q] == ' ') ++q;
+        std::string_view scale;
+        size_t after = p;
+        auto match_word = [&](std::string_view w, std::string_view spoken) -> bool {
+          if (q + w.size() <= t.size() && t.substr(q, w.size()) == w &&
+              (q + w.size() == t.size() || !is_word_ch(t[q + w.size()]))) {
+            scale = spoken;
+            after = q + w.size();
+            return true;
+          }
+          return false;
+        };
+        if (!match_word("trillion", "trillion") && !match_word("billion", "billion") &&
+            !match_word("million", "million") && !match_word("thousand", "thousand") &&
+            !match_word("bn", "billion") && !match_word("K", "thousand") && !match_word("k", "thousand") &&
+            !match_word("M", "million") && !match_word("m", "million") &&
+            !match_word("B", "billion") && !match_word("b", "billion") &&
+            !match_word("T", "trillion") && !match_word("t", "trillion")) {
+          scale = {};
+        }
+        if (!scale.empty()) {
+          if (auto nw = number_words(num_sv)) {
+            out += *nw + " " + std::string(scale) + " " + many;
+            i = after;
+            continue;
+          }
+        }
+        const size_t dot = num_sv.find('.');
+        if (dot != std::string_view::npos && num_sv.size() - dot - 1u == 2u) {
+          auto w = number_words(num_sv.substr(0u, dot));
+          const char c0 = num_sv[dot + 1u], c1 = num_sv[dot + 2u];
+          if (w && std::isdigit(static_cast<unsigned char>(c0)) && std::isdigit(static_cast<unsigned char>(c1))) {
+            const uint64_t cents = static_cast<uint64_t>((c0 - '0') * 10 + (c1 - '0'));
+            const std::string dollars = *w + " " + (*w == "one" ? one : many);
+            const std::string cstr = cardinal(cents) + " " + (cents == 1u ? sm1 : sm);
+            if (cents == 0u) out += dollars;
+            else if (*w == "zero") out += cstr;
+            else out += dollars + " and " + cstr;
+            i = p;
+            continue;
+          }
+        }
+        if (auto nw = number_words(num_sv)) {
+          out += *nw + " " + (*nw == "one" ? one : many);
+          i = p;
+          continue;
+        }
+      }
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+inline std::string apply_dates(std::string_view t) {
+  static constexpr std::array<const char*, 12> kMonths = {
+      "January", "February", "March", "April", "May", "June",
+      "July", "August", "September", "October", "November", "December"};
+  static constexpr std::array<std::pair<std::string_view, size_t>, 25> kMonthNames = {{
+      {"January", 1}, {"February", 2}, {"March", 3}, {"April", 4}, {"May", 5}, {"June", 6},
+      {"July", 7}, {"August", 8}, {"September", 9}, {"October", 10}, {"November", 11}, {"December", 12},
+      {"Sept", 9}, {"Jan", 1}, {"Feb", 2}, {"Mar", 3}, {"Apr", 4}, {"Jun", 6},
+      {"Jul", 7}, {"Aug", 8}, {"Sep", 9}, {"Oct", 10}, {"Nov", 11}, {"Dec", 12}, {"May", 5},
+  }};
+  auto fmt_date = [&](size_t m, uint64_t d, std::optional<uint64_t> y) -> std::optional<std::string> {
+    if (m < 1u || m > 12u || d < 1u || d > 31u) return std::nullopt;
+    std::string s = std::string(kMonths[m - 1u]) + " " + ordinal(d);
+    if (y) s += ", " + year_words(*y);
+    return s;
+  };
+  auto parse_u = [](std::string_view s) -> uint64_t {
+    uint64_t v = 0u;
+    for (char c : s) v = v * 10u + static_cast<uint64_t>(c - '0');
+    return v;
+  };
+  auto all_dig = [](std::string_view s) -> bool {
+    if (s.empty()) return false;
+    for (char c : s) if (c < '0' || c > '9') return false;
+    return true;
+  };
+
+  std::string out;
+  out.reserve(t.size() + 32u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    const bool at_boundary = (i == 0u || !is_word_ch(t[i - 1u]));
+    if (at_boundary && i + 10u <= t.size() && t[i + 4u] == '-' && t[i + 7u] == '-' &&
+        all_dig(t.substr(i, 4u)) && all_dig(t.substr(i + 5u, 2u)) && all_dig(t.substr(i + 8u, 2u)) &&
+        (i + 10u == t.size() || !is_word_ch(t[i + 10u]))) {
+      if (auto s = fmt_date(static_cast<size_t>(parse_u(t.substr(i + 5u, 2u))),
+                            parse_u(t.substr(i + 8u, 2u)), parse_u(t.substr(i, 4u)))) {
+        out += *s;
+        i += 10u;
+        continue;
+      }
+    }
+    if (at_boundary && std::isalpha(static_cast<unsigned char>(t[i]))) {
+      bool matched = false;
+      for (const auto& [mname, midx] : kMonthNames) {
+        if (i + mname.size() <= t.size() && t.substr(i, mname.size()) == mname) {
+          size_t p = i + mname.size();
+          if (p < t.size() && is_word_ch(t[p])) continue;
+          if (p < t.size() && t[p] == '.') ++p;
+          if (p >= t.size() || t[p] != ' ') continue;
+          while (p < t.size() && t[p] == ' ') ++p;
+          size_t d0 = p;
+          while (p < t.size() && std::isdigit(static_cast<unsigned char>(t[p]))) ++p;
+          if (p == d0 || (p - d0) > 2u) continue;
+          const uint64_t day_val = parse_u(t.substr(d0, p - d0));
+          // Optional ordinal suffix (st, nd, rd, th)
+          if (p + 2u <= t.size()) {
+            const std::string_view suf = t.substr(p, 2u);
+            if (suf == "st" || suf == "nd" || suf == "rd" || suf == "th") p += 2u;
+          }
+          if (p < t.size() && (t[p] == ':' || t[p] == '/' || t[p] == '-' || is_word_ch(t[p]))) continue;
+          std::optional<uint64_t> yval;
+          size_t yend = p;
+          size_t q = p;
+          if (q < t.size() && t[q] == ',') ++q;
+          size_t sp = q;
+          while (q < t.size() && t[q] == ' ') ++q;
+          if (q > sp && q + 4u <= t.size() && all_dig(t.substr(q, 4u)) &&
+              (q + 4u == t.size() || !is_word_ch(t[q + 4u]))) {
+            yval = parse_u(t.substr(q, 4u));
+            yend = q + 4u;
+          }
+          if (auto s = fmt_date(midx, day_val, yval)) {
+            out += *s;
+            i = yend;
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) continue;
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+inline std::string apply_comma_numbers(std::string_view t) {
+  std::string out;
+  out.reserve(t.size() + 16u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    if (std::isdigit(static_cast<unsigned char>(t[i])) && (i == 0u || !is_word_ch(t[i - 1u]))) {
+      size_t j = i;
+      bool has_comma = false;
+      while (j < t.size() && (std::isdigit(static_cast<unsigned char>(t[j])) || t[j] == ',' || t[j] == '.')) {
+        if (t[j] == ',') has_comma = true;
+        ++j;
+      }
+      while (j > i && (t[j - 1u] == '.' || t[j - 1u] == ',')) --j;
+      if (has_comma && (j == t.size() || !is_word_ch(t[j]))) {
+        if (auto nw = number_words(t.substr(i, j - i))) {
+          out += *nw;
+          i = j;
+          continue;
+        }
+      }
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+}  // namespace reading_detail
+
+[[nodiscard]] inline std::string normalize_voice_reading(
+    std::string_view text, std::string_view language = "english") {
+  std::string t = reading_detail::apply_names(text);
+  std::string lang_low;
+  for (unsigned char c : language) lang_low.push_back(static_cast<char>(std::tolower(c)));
+  if (lang_low != "english") return t;
+  t = reading_detail::apply_money(t);
+  t = reading_detail::apply_dates(t);
+  t = reading_detail::apply_comma_numbers(t);
+  return t;
+}
+
+// ---------------------------------------------------------------------------
 // 3. `.voice` Shelf Format Reader (`shelf.rs` parity + SHA-256 verification)
 // ---------------------------------------------------------------------------
 
