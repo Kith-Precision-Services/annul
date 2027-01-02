@@ -1847,6 +1847,8 @@ class Dory2MmServer {
     const auto* answers = resp.get("answers") ? resp.get("answers")->as_object() : nullptr;
     if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
 
+    const bool include_diag =
+        root.get("include_diagnostics") && root.get("include_diagnostics")->as_bool().value_or(false);
     std::string out = "{\"model\":" + nano_mm::json_quote(cfg_.model_alias) + ",\"answers\":{";
     bool first_a = true;
     for (const auto& qid : q_order) {
@@ -1921,6 +1923,23 @@ class Dory2MmServer {
                ",\"probabilities\":" + prob_json +
                ",\"confidence\":" + nano_mm::json_double(src.get_f64("confidence").value_or(0.0));
         append_visual_zoom_fields(out, src);
+        if (include_diag) {
+          if (const auto* diag = src.get("unknown_trade_diag"); diag && !diag->is_null()) {
+            out += ",\"unknown_trade_diag\":" + serialize_json_value(*diag);
+          }
+          if (src.get_bool("unknown_trade_graph_applied").value_or(false)) {
+            out += ",\"unknown_trade_graph_applied\":true";
+          }
+          if (src.get_bool("auto_ledger_applied").value_or(false)) {
+            out += ",\"auto_ledger_applied\":true";
+          }
+          if (src.get_bool("contender_duel_applied").value_or(false)) {
+            out += ",\"contender_duel_applied\":true";
+          }
+          if (src.get_bool("wide_fanout_cyclic_applied").value_or(false)) {
+            out += ",\"wide_fanout_cyclic_applied\":true";
+          }
+        }
         out += "}";
       }
     }
@@ -8432,6 +8451,13 @@ class Dory2MmServer {
 
           const std::string raw_state_for_tree = eff_state;
           size_t auto_ledger_clauses = 0u;
+          size_t utg_parsed_rules = 0u;
+          size_t utg_numeric_rules = 0u;
+          size_t utg_qual_rules = 0u;
+          size_t utg_level_rules = 0u;
+          size_t utg_pct_rules = 0u;
+          size_t utg_delta_rules = 0u;
+          const char* utg_gate_reason = "skipped";
 
           // Rank 2 + Rank 3: 100% label-free, domain-agnostic AutoClauseLedger +
           // Howard Hinnant civil-date spans + WorkedExampleDiff (strictly bitwise no-op
@@ -8470,17 +8496,30 @@ class Dory2MmServer {
           if (req_w2.auto_clause_ledger && fs_shots.empty() && !has_media &&
               keys.size() >= 2u && !raw_state_for_tree.empty()) {
             const std::string trimmed_raw = dory2_det::trim_ws(raw_state_for_tree);
-            if (!trimmed_raw.empty() && trimmed_raw.front() != '{') {
-              std::unordered_set<std::string> valid_key_set(keys.begin(), keys.end());
-              const auto parsed_utg = dory2_unknown_graph::parse_ordered_rules(eff_ask, valid_key_set);
-              size_t numeric_rule_count = 0u;
+            if (trimmed_raw.empty() || trimmed_raw.front() == '{') {
+              utg_gate_reason = "json_state";
+            } else {
+              const auto parsed_utg =
+                  dory2_unknown_graph::parse_ordered_rules_with_options(eff_ask, pairs);
+              utg_parsed_rules = parsed_utg.rules.size();
               for (const auto& r : parsed_utg.rules) {
-                if (dory2_unknown_graph::parse_numeric_bound(r.first).has_value()) {
-                  ++numeric_rule_count;
+                if (const auto b = dory2_unknown_graph::parse_numeric_bound(r.first)) {
+                  ++utg_numeric_rules;
+                  if (b->is_delta) ++utg_delta_rules;
+                  else if (b->is_pct) ++utg_pct_rules;
+                  else ++utg_level_rules;
+                } else {
+                  ++utg_qual_rules;
                 }
               }
-              if (!parsed_utg.empty() && numeric_rule_count >= 1u &&
-                  auto_ledger_clauses < numeric_rule_count) {
+              if (parsed_utg.empty()) {
+                utg_gate_reason = "no_ordered_rules";
+              } else if (utg_numeric_rules == 0u) {
+                utg_gate_reason = "no_numeric_rules";
+              } else if (auto_ledger_clauses >= utg_numeric_rules) {
+                utg_gate_reason = "covered_by_auto_ledger";
+              } else {
+                utg_gate_reason = "fired";
                 bool tree_err = false;
                 int tree_st = 200;
                 std::string tree_err_msg;
@@ -8537,6 +8576,10 @@ class Dory2MmServer {
                 }
               }
             }
+          } else if (!fs_shots.empty()) {
+            utg_gate_reason = "few_shot";
+          } else if (has_media) {
+            utg_gate_reason = "has_media";
           }
 
           // Rank 4: Optional pre-state causal focus header for genuinely long zero-shot DoryJson states
@@ -9300,6 +9343,16 @@ class Dory2MmServer {
         if (unknown_trade_graph_applied) {
           answers_json += ",\"unknown_trade_graph_applied\":true";
         }
+        answers_json += ",\"unknown_trade_diag\":{\"fired\":" +
+                        std::string(unknown_trade_graph_applied ? "true" : "false") +
+                        ",\"gate_reason\":" + nano_mm::json_quote(utg_gate_reason) +
+                        ",\"parsed_rules\":" + std::to_string(utg_parsed_rules) +
+                        ",\"numeric_rules\":" + std::to_string(utg_numeric_rules) +
+                        ",\"auto_ledger_clauses\":" + std::to_string(auto_ledger_clauses) +
+                        ",\"qual_rules\":" + std::to_string(utg_qual_rules) +
+                        ",\"level_rules\":" + std::to_string(utg_level_rules) +
+                        ",\"pct_rules\":" + std::to_string(utg_pct_rules) +
+                        ",\"delta_rules\":" + std::to_string(utg_delta_rules) + "}";
         if (dory_json_preface_applied) {
           answers_json += ",\"dory_json_preface_applied\":true";
         }

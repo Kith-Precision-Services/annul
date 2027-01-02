@@ -69,6 +69,38 @@ void test_rule_formats() {
   assert(!none_fallback.empty());
   assert(none_fallback.otherwise_key == "fallback");
 
+  // Bulleted lists, "if ...;" semicolon prose, sentence prose, key-first, and criteria fallback.
+  const std::string bullets =
+      "- hotter than 28 C -> hot\n"
+      "- under 15% full: low\n"
+      "- otherwise -> fallback\n";
+  const auto parsed_bullets = parse_ordered_rules(bullets, kKeys);
+  assert(!parsed_bullets.empty() && parsed_bullets.rules.size() == 2u);
+  assert(parsed_bullets.otherwise_key == "fallback");
+
+  const auto if_semi = parse_ordered_rules(
+      "If hotter than 28 C, hot; if under 15% full, low; otherwise fallback.", kKeys);
+  assert(!if_semi.empty() && if_semi.rules.size() == 2u && if_semi.otherwise_key == "fallback");
+
+  const auto prose_sents = parse_ordered_rules(
+      "If hotter than 28 C, hot. When under 15% full, low. Otherwise fallback.", kKeys);
+  assert(!prose_sents.empty() && prose_sents.rules.size() == 2u &&
+         prose_sents.otherwise_key == "fallback");
+
+  const auto key_first = parse_ordered_rules(
+      "hot: when hotter than 28 C\nlow: when under 15% full\nfallback: otherwise\n", kKeys);
+  assert(!key_first.empty() && key_first.rules.size() == 2u &&
+         key_first.otherwise_key == "fallback");
+
+  const Options crit_opts = {
+      {"hot", "When hotter than 28 C"},
+      {"low", "When under 15% full"},
+      {"fallback", "Otherwise"},
+  };
+  const auto from_crit = parse_ordered_rules_with_options("Which action applies?", crit_opts);
+  assert(!from_crit.empty() && from_crit.rules.size() == 2u &&
+         from_crit.otherwise_key == "fallback");
+
   const auto too_few = parse_ordered_rules("1. hotter than 28 C -> hot", kKeys);
   assert(too_few.empty());
   const auto invalid = parse_ordered_rules(
@@ -111,6 +143,8 @@ void test_sentence_extraction_and_order() {
   assert(detect_from_before_order("It is 1.4 C than 2.8 C."));
   assert(detect_from_before_order("It is 1.4 C, 2.8 C yesterday."));
   assert(!detect_from_before_order("It moved from 2.8 C to 1.4 C."));
+  // Regression guard: "79 last evening and stands at 69" has 79 earlier, NOT 69!
+  assert(!detect_from_before_order("Soil moisture stood at 79 last evening and stands at 69."));
   std::printf("[PASS] sentence extraction and temporal order\n");
 }
 
@@ -136,7 +170,7 @@ void test_qualitative_and_level_decisions() {
       [](std::string_view, std::string_view, const Options&) -> Choice {
         return {"no", 0.95};
       });
-  assert(fallback.first == "fallback" && fallback.second == 0.0);
+  assert(fallback.first == "fallback" && fallback.second == 0.95);
 
   const std::string levels =
       "1. hotter than 28 C -> hot\n"
@@ -230,6 +264,26 @@ void test_percentage_ratios_and_fallback_cap() {
         return {"leftover", 0.9};
       });
   assert(leftover.first == "low");
+
+  // Regression guard: whole before part ("Of 300 gloves ..., 204 have been used") -> 96/300 = 32%,
+  // must NOT invert to (204-300)/204 = -47% < 10%!
+  const auto whole_first = run_unknown_trade_tree(
+      "Of 300 items in the cupboard this morning, 204 have been used.", percentages, options,
+      [](std::string_view, std::string_view, const Options&) -> Choice {
+        return {"leftover", 0.9};
+      });
+  assert(whole_first.first == "fallback");
+
+  // Relative percentage delta: 100 -> 130 is +30% > 25%.
+  const Options pct_delta_opts = {{"up", "up"}, {"low", "low"}, {"fallback", "fallback"}};
+  const auto pct_delta = run_unknown_trade_tree(
+      "Output went from 100 to 130 units.",
+      "1. rose by more than 25% -> up\n2. under 10% full -> low\n3. otherwise -> fallback\n",
+      pct_delta_opts,
+      [](std::string_view, std::string_view, const Options&) -> Choice {
+        return {"first_to_second", 0.9};
+      });
+  assert(pct_delta.first == "up");
 
   const auto explicit_pct = run_unknown_trade_tree("5% left and 95% used.", percentages, options,
       [](std::string_view, std::string_view, const Options&) -> Choice {
