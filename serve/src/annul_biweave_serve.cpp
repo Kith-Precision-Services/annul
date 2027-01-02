@@ -16,6 +16,7 @@
 #include "kps/keel/native_json_wire.hpp"
 #include "kps/keel/pixtral_vision_config.hpp"
 #include "kps/serve/biweave_house_cli.hpp"
+#include "kps/serve/dory2_voice_http.hpp"
 #include "kps/serve/http_edge.hpp"
 #include "kps/serve/tetractys_media_determinists.hpp"
 
@@ -70,6 +71,7 @@ struct BiweaveServeOptions {
   std::string ze_pci_bdf;
   bool allow_cpu{false};
   bool enable_graphs{true};
+  int32_t slots{4};
   bool self_test{false};
 };
 
@@ -93,6 +95,7 @@ void print_usage() {
       << "  --ze-pci-bdf <bdf>             Intel Xe2 PCI BDF\n"
       << "  --allow-cpu                    Allow CPU fallback (default: fail closed if GPU unavailable)\n"
       << "  --no-graphs                    Disable GPU execution graph capture/replay\n"
+      << "  --slots <N>                    Concurrent gateway-visible service slots (1..64, default: 4)\n"
       << "  --self-test                    Print commit + compiled backends and exit 0\n";
 }
 
@@ -163,6 +166,10 @@ bool parse_args(int argc, char** argv, BiweaveServeOptions& opts, std::string& e
       opts.allow_cpu = true;
     } else if (arg == "--no-graphs") {
       opts.enable_graphs = false;
+    } else if (arg == "--slots") {
+      const auto v = need_val(i, arg);
+      if (!err.empty()) return false;
+      opts.slots = std::clamp<int32_t>(std::atoi(std::string(v).c_str()), 1, 64);
     } else {
       err = "unknown option: " + std::string(arg);
       return false;
@@ -298,12 +305,65 @@ int main(int argc, char** argv) {
 
   std::atomic<uint64_t> vision_reqs{0};
   std::atomic<uint64_t> audio_reqs{0};
+  std::array<std::atomic<bool>, 64> slot_busy{};
+  for (auto& b : slot_busy) b.store(false, std::memory_order_relaxed);
+  const int32_t num_slots = std::clamp<int32_t>(opts.slots, 1, 64);
+
+  struct SlotGuard {
+    std::array<std::atomic<bool>, 64>* slots_arr{nullptr};
+    int32_t id{-1};
+    SlotGuard(std::array<std::atomic<bool>, 64>& arr, int32_t cap) : slots_arr(&arr) {
+      for (int32_t i = 0; i < cap; ++i) {
+        bool expected = false;
+        if (arr[static_cast<size_t>(i)].compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+          id = i;
+          return;
+        }
+      }
+    }
+    ~SlotGuard() {
+      if (slots_arr != nullptr && id >= 0) {
+        (*slots_arr)[static_cast<size_t>(id)].store(false, std::memory_order_release);
+      }
+    }
+    SlotGuard(const SlotGuard&) = delete;
+    SlotGuard& operator=(const SlotGuard&) = delete;
+  };
+
+  auto count_busy_slots = [&]() -> int32_t {
+    int32_t busy = 0;
+    for (int32_t i = 0; i < num_slots; ++i) {
+      if (slot_busy[static_cast<size_t>(i)].load(std::memory_order_acquire)) ++busy;
+    }
+    return busy;
+  };
+
+  auto slots_json = [&]() -> std::string {
+    std::ostringstream oss;
+    oss << "[";
+    for (int32_t i = 0; i < num_slots; ++i) {
+      if (i > 0) oss << ",";
+      const bool busy = slot_busy[static_cast<size_t>(i)].load(std::memory_order_acquire);
+      oss << "{\"id\":" << i
+          << ",\"is_processing\":" << (busy ? "true" : "false")
+          << ",\"in_use\":" << (busy ? "true" : "false")
+          << ",\"state\":\"" << (busy ? "processing" : "idle") << "\"}";
+    }
+    oss << "]";
+    return oss.str();
+  };
 
   auto health_json = [&]() -> std::string {
+    const int32_t busy = count_busy_slots();
     std::ostringstream oss;
     oss << "{\"status\":\"ok\",\"service\":\"annul_biweave_serve\""
         << ",\"model\":\"" << json_esc(opts.alias) << "\""
         << ",\"commit\":\"" << kps::keel::annul_commit() << "\""
+        << ",\"total_slots\":" << num_slots
+        << ",\"slots_total\":" << num_slots
+        << ",\"slots_processing\":" << busy
+        << ",\"slots_idle\":" << (num_slots - busy)
         << ",\"biweave_vision_ready\":" << (vis_eng.loaded() ? "true" : "false")
         << ",\"biweave_vision_backend\":\"" << (vis_eng.loaded() ? vis_eng.active_backend_name() : "none") << "\""
         << ",\"biweave_vision_gpu_active\":" << (vis_eng.gpu_active() ? "true" : "false")
@@ -326,8 +386,69 @@ int main(int argc, char** argv) {
     return oss.str();
   };
 
+  auto run_audio_chunks = [&](
+      const std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord>& chunks,
+      std::vector<std::string>& grounded_blocks,
+      std::ostringstream& metrics,
+      bool& first_metric,
+      bool return_embeddings,
+      std::vector<float>& first_embed_vec,
+      double& total_duration_s) {
+    if (!aud_eng.loaded()) throw std::runtime_error("Biweave audio trunk is not loaded");
+    if (chunks.empty()) throw std::runtime_error("input_audio produced zero chunks");
+    const uint32_t total_ch = static_cast<uint32_t>(chunks.size());
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      const auto& ch = chunks[ci];
+      const double sr = (ch.sample_rate > 0u) ? static_cast<double>(ch.sample_rate) : 16000.0;
+      total_duration_s += static_cast<double>(ch.mono_f32.size()) / sr;
+      const auto sha = kps::keel::gemma4::compute_pcm_f32_content_sha256(
+          ch.mono_f32, kps::keel::gemma4::kAudioSampleRate);
+      kps::keel::ast::AstTagResult ast_res;
+      const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
+      std::vector<float> aud_1024;
+      int32_t n_toks = 0;
+      std::string derr;
+      const auto t0 = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::mutex> lk(gpu_mu);
+        if (!aud_eng.encode_pcm_16khz(ch.mono_f32, aud_1024, n_toks, derr)) {
+          throw std::runtime_error("Biweave GPU audio encode failed: " + derr);
+        }
+        if (ast_eng.loaded()) {
+          std::string ast_err;
+          if (ast_eng.tag_waveform(
+                  ch.mono_f32, kps::keel::gemma4::kAudioSampleRate, ast_res, ast_err)) {
+            ast_ptr = &ast_res;
+          }
+        }
+      }
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      audio_reqs.fetch_add(1u, std::memory_order_relaxed);
+      const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
+          ch.mono_f32, static_cast<int32_t>(kps::keel::gemma4::kAudioSampleRate),
+          n_toks, sha, ast_ptr);
+      grounded_blocks.push_back(
+          kps::serve::tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
+              static_cast<uint32_t>(ci + 1u), total_ch, ch.start_ms, ch.end_ms, afacts));
+      if (return_embeddings && first_embed_vec.empty()) first_embed_vec = std::move(aud_1024);
+      if (!first_metric) metrics << ",";
+      first_metric = false;
+      metrics << std::fixed << std::setprecision(3)
+              << "{\"kind\":\"audio\",\"backend\":\"" << aud_eng.active_backend_name()
+              << "\",\"tokens\":" << n_toks << ",\"dim\":1024"
+              << ",\"encode_ms\":" << ms
+              << ",\"rms\":" << vec_l2_rms(return_embeddings ? std::span<const float>(first_embed_vec) : std::span<const float>(aud_1024))
+              << ",\"ced_tagged\":" << (ast_ptr != nullptr ? "true" : "false")
+              << ",\"graph_captures\":" << aud_eng.graph_captures()
+              << ",\"graph_hits\":" << aud_eng.graph_hits() << "}";
+    }
+  };
+
   auto handle_chat_or_embed = [&](kps::serve::HttpRequest&& req, bool is_embed) -> kps::serve::ChatPathResult {
     namespace jw = kps::keel::native_json_wire;
+    SlotGuard slot_guard(slot_busy, num_slots);
     kps::serve::ChatPathResult res{};
     try {
       const auto root = jw::object(trim_ws(req.body_view()));
@@ -409,52 +530,9 @@ int main(int argc, char** argv) {
                       wav.mono_f32, wav.sample_rate, kps::keel::gemma4::kAudioSampleRate);
         const auto chunks = kps::keel::biweave_vision::rechunk_biweave_audio_pcm_8s(
             pcm_16k, 0, 8.0);
-        if (chunks.empty()) throw std::runtime_error("input_audio produced zero chunks");
-        const uint32_t total_ch = static_cast<uint32_t>(chunks.size());
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-          const auto& ch = chunks[ci];
-          const auto sha = kps::keel::gemma4::compute_pcm_f32_content_sha256(
-              ch.mono_f32, kps::keel::gemma4::kAudioSampleRate);
-          kps::keel::ast::AstTagResult ast_res;
-          const kps::keel::ast::AstTagResult* ast_ptr = nullptr;
-          std::vector<float> aud_1024;
-          int32_t n_toks = 0;
-          const auto t0 = std::chrono::steady_clock::now();
-          {
-            std::lock_guard<std::mutex> lk(gpu_mu);
-            if (!aud_eng.encode_pcm_16khz(ch.mono_f32, aud_1024, n_toks, derr)) {
-              throw std::runtime_error("Biweave GPU audio encode failed: " + derr);
-            }
-            if (ast_eng.loaded()) {
-              std::string ast_err;
-              if (ast_eng.tag_waveform(
-                      ch.mono_f32, kps::keel::gemma4::kAudioSampleRate, ast_res, ast_err)) {
-                ast_ptr = &ast_res;
-              }
-            }
-          }
-          const double ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count();
-          audio_reqs.fetch_add(1u, std::memory_order_relaxed);
-          const auto afacts = kps::serve::tetractys::AcousticProsodyDeterminist::analyze(
-              ch.mono_f32, static_cast<int32_t>(kps::keel::gemma4::kAudioSampleRate),
-              n_toks, sha, ast_ptr);
-          grounded_blocks.push_back(
-              kps::serve::tetractys::AcousticProsodyDeterminist::format_grounded_audio_header(
-                  static_cast<uint32_t>(ci + 1u), total_ch, ch.start_ms, ch.end_ms, afacts));
-          if (return_embeddings && first_embed_vec.empty()) first_embed_vec = std::move(aud_1024);
-          if (!first_metric) metrics << ",";
-          first_metric = false;
-          metrics << std::fixed << std::setprecision(3)
-                  << "{\"kind\":\"audio\",\"backend\":\"" << aud_eng.active_backend_name()
-                  << "\",\"tokens\":" << n_toks << ",\"dim\":1024"
-                  << ",\"encode_ms\":" << ms
-                  << ",\"rms\":" << vec_l2_rms(return_embeddings ? std::span<const float>(first_embed_vec) : std::span<const float>(aud_1024))
-                  << ",\"ced_tagged\":" << (ast_ptr != nullptr ? "true" : "false")
-                  << ",\"graph_captures\":" << aud_eng.graph_captures()
-                  << ",\"graph_hits\":" << aud_eng.graph_hits() << "}";
-        }
+        double dur_s = 0.0;
+        run_audio_chunks(chunks, grounded_blocks, metrics, first_metric,
+                         return_embeddings, first_embed_vec, dur_s);
       };
 
       if (auto mit = root.find("messages"); mit != root.end() && trim_ws(mit->second).starts_with('[')) {
@@ -528,17 +606,137 @@ int main(int argc, char** argv) {
     }
   };
 
+  auto handle_audio_transcriptions = [&](kps::serve::HttpRequest&& req) -> kps::serve::HttpRouteResponse {
+    namespace jw = kps::keel::native_json_wire;
+    SlotGuard slot_guard(slot_busy, num_slots);
+    try {
+      if (!aud_eng.loaded()) {
+        return {503, "{\"error\":{\"message\":\"Biweave audio trunk is not loaded\"}}", "application/json"};
+      }
+      const std::string ct_low = kps::serve::biweave_http_detail::ascii_lower(req.content_type);
+      std::vector<uint8_t> raw_bytes;
+      std::string fmt = "auto";
+      auto resp_fmt = kps::serve::dory2::TranscriptionResponseFormat::Json;
+
+      if (ct_low.find("multipart/form-data") != std::string::npos) {
+        std::string boundary;
+        std::string merr;
+        if (!kps::serve::dory2::extract_multipart_boundary(req.content_type, boundary, merr)) {
+          return {400, "{\"error\":{\"message\":\"" + json_esc(merr) + "\"}}", "application/json"};
+        }
+        std::vector<kps::serve::dory2::MultipartFormPart> parts;
+        if (!kps::serve::dory2::parse_multipart_form_data(req.body_view(), boundary, parts, merr)) {
+          return {400, "{\"error\":{\"message\":\"" + json_esc(merr) + "\"}}", "application/json"};
+        }
+        bool found_file = false;
+        for (const auto& p : parts) {
+          if (p.name == "file") {
+            raw_bytes.assign(
+                reinterpret_cast<const uint8_t*>(p.data.data()),
+                reinterpret_cast<const uint8_t*>(p.data.data()) + p.data.size());
+            if (!p.filename.empty()) {
+              const auto dot = p.filename.rfind('.');
+              if (dot != std::string::npos && dot + 1u < p.filename.size()) {
+                fmt = kps::serve::biweave_http_detail::ascii_lower(p.filename.substr(dot + 1u));
+              }
+            }
+            if (fmt == "auto" && !p.content_type.empty()) {
+              fmt = kps::serve::biweave_http_detail::ascii_lower(p.content_type);
+            }
+            found_file = true;
+          } else if (p.name == "response_format") {
+            if (!kps::serve::dory2::parse_transcription_response_format(p.data, resp_fmt)) {
+              return {400, "{\"error\":{\"message\":\"unsupported response_format (expected json, text, verbose_json)\"}}", "application/json"};
+            }
+          }
+        }
+        if (!found_file || raw_bytes.empty()) {
+          return {400, "{\"error\":{\"message\":\"multipart/form-data missing non-empty 'file' part\"}}", "application/json"};
+        }
+      } else {
+        const auto root = jw::object(trim_ws(req.body_view()));
+        std::string b64;
+        if (auto it = root.find("input_audio"); it != root.end()) {
+          const auto av = trim_ws(it->second);
+          b64 = av.starts_with('{') ? jw::string(trim_ws(jw::object(av).at("data"))) : jw::string(av);
+        } else if (auto it = root.find("audio"); it != root.end()) {
+          const auto av = trim_ws(it->second);
+          b64 = av.starts_with('{') ? jw::string(trim_ws(jw::object(av).at("data"))) : jw::string(av);
+        } else if (auto it = root.find("data"); it != root.end()) {
+          b64 = jw::string(trim_ws(it->second));
+        } else if (auto it = root.find("file"); it != root.end()) {
+          b64 = jw::string(trim_ws(it->second));
+        }
+        if (auto it = root.find("format"); it != root.end() && trim_ws(it->second) != "null") {
+          fmt = kps::serve::biweave_http_detail::ascii_lower(jw::string(trim_ws(it->second)));
+        }
+        if (auto it = root.find("response_format"); it != root.end() && trim_ws(it->second) != "null") {
+          if (!kps::serve::dory2::parse_transcription_response_format(jw::string(trim_ws(it->second)), resp_fmt)) {
+            return {400, "{\"error\":{\"message\":\"unsupported response_format (expected json, text, verbose_json)\"}}", "application/json"};
+          }
+        }
+        if (b64.empty()) {
+          return {400, "{\"error\":{\"message\":\"POST /v1/audio/transcriptions requires multipart/form-data 'file' or JSON base64 'file'/'data'/'input_audio'\"}}", "application/json"};
+        }
+        std::string mime, derr;
+        kps::keel::gemma4::IngestStatus ist{};
+        if (!kps::keel::gemma4::decode_ingest_data_uri_or_base64(b64, mime, raw_bytes, ist, 50ull << 20)) {
+          return {400, "{\"error\":{\"message\":\"invalid audio base64: " + json_esc(ist.message) + "\"}}", "application/json"};
+        }
+        if (fmt == "auto" && !mime.empty()) fmt = mime;
+      }
+
+      const auto policy = kps::keel::biweave_vision::BiweaveIngestPolicy::ForDory2();
+      const auto tools = kps::keel::gemma4::IngestToolRegistry::discover();
+      std::vector<kps::keel::biweave_vision::BiweaveAudioChunkRecord> chunks;
+      kps::keel::gemma4::IngestStatus ist{};
+      if (!kps::keel::biweave_vision::ingest_biweave_audio_bytes(
+              raw_bytes, fmt, policy, tools, chunks, ist, kps::keel::gemma4::kAudioSampleRate)) {
+        return {400, "{\"error\":{\"message\":\"failed to decode audio: " + json_esc(ist.message) + "\"}}", "application/json"};
+      }
+
+      std::vector<std::string> grounded_blocks;
+      std::ostringstream metrics;
+      metrics << "[";
+      bool first_metric = true;
+      std::vector<float> unused_emb;
+      double duration_s = 0.0;
+      run_audio_chunks(chunks, grounded_blocks, metrics, first_metric,
+                       /*return_embeddings=*/false, unused_emb, duration_s);
+      metrics << "]";
+
+      std::string text;
+      for (size_t i = 0; i < grounded_blocks.size(); ++i) {
+        if (i > 0) text += "\n";
+        text += grounded_blocks[i];
+      }
+
+      if (resp_fmt == kps::serve::dory2::TranscriptionResponseFormat::Text) {
+        return {200, std::move(text), "text/plain; charset=utf-8"};
+      }
+      std::ostringstream resp;
+      resp << std::fixed << std::setprecision(3)
+           << "{\"text\":\"" << json_esc(text) << "\""
+           << ",\"duration\":" << duration_s
+           << ",\"model\":\"" << json_esc(opts.alias) << "\""
+           << ",\"biweave_metrics\":" << metrics.str() << "}";
+      return {200, resp.str(), "application/json"};
+    } catch (const std::exception& ex) {
+      return {400, "{\"error\":{\"message\":\"" + json_esc(ex.what()) + "\"}}", "application/json"};
+    }
+  };
+
   kps::serve::HttpEdgeConfig ecfg{};
   ecfg.host = opts.host;
   ecfg.port = opts.port;
-  ecfg.workers = 4;
+  ecfg.workers = static_cast<std::uint64_t>(std::max<int32_t>(4, num_slots));
   ecfg.max_body_bytes = 64ull << 20;
   kps::serve::HttpEdge edge(ecfg);
   g_edge_ptr = &edge;
 
   edge.set_health_handler(health_json);
   edge.set_props_handler(health_json);
-  edge.set_slots_handler([]() { return "[]"; });
+  edge.set_slots_handler(slots_json);
   edge.set_models_handler([&]() {
     return "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_esc(opts.alias) +
            "\",\"object\":\"model\",\"owned_by\":\"kps-biweave\"}]}";
@@ -550,13 +748,11 @@ int main(int argc, char** argv) {
     return handle_chat_or_embed(std::move(req), /*is_embed=*/true);
   });
   edge.set_audio_speech_handler([&](kps::serve::HttpRequest&& req) {
+    SlotGuard slot_guard(slot_busy, num_slots);
     return kps::serve::handle_biweave_audio_speech_request(
         tts_client.is_configured() ? &tts_client : nullptr, req.body_view());
   });
-  edge.set_audio_transcriptions_handler([&](kps::serve::HttpRequest&& req) -> kps::serve::HttpRouteResponse {
-    auto r = handle_chat_or_embed(std::move(req), /*is_embed=*/false);
-    return {r.http_status, std::move(r.body), "application/json"};
-  });
+  edge.set_audio_transcriptions_handler(handle_audio_transcriptions);
 
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
