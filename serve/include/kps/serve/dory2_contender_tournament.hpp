@@ -107,7 +107,7 @@ struct ZeroTokenTourneyConfig {
   double soft_nll_temp = 2.5;            // legacy Boltzmann diagnostic temp
   double raw_rival_temp = 1.25;          // v2.1: fanout-invariant rival NLL temperature (p_1 > 92% stays 1-pass)
   double escalate_soft_nll = 0.14;       // ~24-30% escalation rate; confident hits stay 1-pass!
-  double escalate_ramp_width = 0.08;     // C^1 Hermite smooth ramp [u_gate - 0.08, u_gate] (no step cliff at 0.14!)
+  double escalate_ramp_width = 0.06;     // C^1 Hermite smooth ramp [0.08, 0.14] (healthy u<=0.08 stays 1-pass!)
   double wide_cyclic_min_u = 0.22;       // v2.1: calibrated u floor for Wave A wide_fanout_cyclic
   double post_cyclic_duel_nll = 0.24;    // escalate wide-K after 4-pass Weyl wave into Top-M duel
   double post_cyclic_ramp_width = 0.08;  // C^1 Hermite smooth ramp [0.16, 0.24] after Wave A
@@ -915,8 +915,9 @@ struct EscalationPlan {
           : 0.0;
 
   const double base_u = std::max(u_raw, u_cal);
-  const double shear_bonus =
-      (base_u >= cfg.min_u_for_stall) ? (cfg.shear_uncertainty_gain * plan.late_loop_shear) : 0.0;
+  const double stall_u_lo = std::max(0.0, cfg.min_u_for_stall - 0.03);  // [0.05, 0.08]
+  const double stall_u_ramp = smoothstep_ramp(base_u, stall_u_lo, cfg.min_u_for_stall);
+  const double shear_bonus = stall_u_ramp * (cfg.shear_uncertainty_gain * plan.late_loop_shear);
   plan.soft_nll = base_u + shear_bonus;
   plan.top1_top2_margin = cal_logits[ranked[0]] - cal_logits[ranked[1]];
   plan.kolmogorov_tail_e = kolmogorov_cascade_tail_energy(cal_logits, ranked, 2u);
@@ -932,6 +933,16 @@ struct EscalationPlan {
   const bool hard_delta_stalled = (loop_delta_norm > 0.0 && loop_delta_norm < 0.896);
   plan.loop_stalled = (base_u >= cfg.min_u_for_stall) && (cos_stalled || hard_delta_stalled);
 
+  // Smooth C^1 stall & z3-flip escalation weights (zero hard step cliffs at 0.08 / 0.10 / 0.490 / 0.896!):
+  const double cos_stall_w =
+      smoothstep_ramp(cos_s3_s4, cfg.max_cos_s3_s4 - 0.015, cfg.max_cos_s3_s4 + 0.015) *
+      ((loop_delta_norm <= 0.0)
+           ? 1.0
+           : smoothstep_ramp(cfg.stall_delta_crit - loop_delta_norm, -0.015, 0.015));
+  const double delta_stall_w =
+      (loop_delta_norm > 0.0) ? smoothstep_ramp(0.896 - loop_delta_norm, -0.012, 0.012) : 0.0;
+  const double stall_beta_scale = stall_u_ramp * std::max(cos_stall_w, delta_stall_w);
+
   const bool force_k5_cascade_c5 =
       (k == 5u && cfg.exact_c5_latin_on_k5 && cfg.is_complement_cascade &&
        cfg.always_run_c5_on_k5_cascade);
@@ -942,19 +953,23 @@ struct EscalationPlan {
                  ? std::min(cfg.escalate_soft_nll, cfg.cascade_u_gate)
                  : cfg.escalate_soft_nll);
 
-  // Guard z3_z4_flip with min_u_for_z3_flip so converged Loop-4 decisions (p_1 > 90.5%)
-  // are never perturbed by normal Loop-3 -> Loop-4 routing convergence!
-  const bool guarded_z3_flip =
-      plan.z3_z4_flip &&
-      (eff_escalate_u <= 0.0 || base_u >= std::min(cfg.min_u_for_z3_flip, eff_escalate_u + 0.08));
+  // Smooth z3_z4_flip ramp over [z3_thr - 0.04, z3_thr] so converged Loop-4 decisions (u < 0.06)
+  // stay 1-pass while borderline z3 flips around 0.10 never suffer a hard 0 -> 1 cliff.
+  const double z3_thr = std::min(cfg.min_u_for_z3_flip, eff_escalate_u + 0.08);
+  const double z3_beta_scale =
+      plan.z3_z4_flip
+          ? ((eff_escalate_u <= 0.0) ? 1.0
+                                     : smoothstep_ramp(base_u, std::max(0.0, z3_thr - 0.04), z3_thr))
+          : 0.0;
 
-  const bool hard_escalate =
-      force_k5_cascade_c5 || guarded_z3_flip || plan.loop_stalled || (eff_escalate_u <= 0.0);
+  const bool forced_full = force_k5_cascade_c5 || (eff_escalate_u <= 0.0);
   const double u_ramp_lo =
       (eff_escalate_u <= 0.0) ? 0.0 : std::max(0.0, eff_escalate_u - cfg.escalate_ramp_width);
+  const double u_beta_scale =
+      forced_full ? 1.0 : smoothstep_ramp(plan.soft_nll, u_ramp_lo, eff_escalate_u);
   plan.duel_beta_scale =
-      hard_escalate ? 1.0 : smoothstep_ramp(plan.soft_nll, u_ramp_lo, eff_escalate_u);
-  plan.should_escalate = hard_escalate || (plan.soft_nll > u_ramp_lo);
+      forced_full ? 1.0 : std::max({u_beta_scale, stall_beta_scale, z3_beta_scale});
+  plan.should_escalate = forced_full || (plan.duel_beta_scale > 0.0);
   if (!plan.should_escalate) return plan;
 
   if (k >= cfg.wide_fanout_min_k) {

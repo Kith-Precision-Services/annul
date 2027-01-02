@@ -1216,6 +1216,14 @@ void test_close_call_smooth_ramp_and_disagreement_tempering() {
   assert(p_lo.should_escalate && p_hi.should_escalate);
   assert(std::abs(p_hi.duel_beta_scale - p_lo.duel_beta_scale) < 0.05);
 
+  // Smooth continuity across min_u_for_stall = 0.08 when cos_s3_s4 > 0.490 (no 0.079 vs 0.081 cliff!):
+  const std::vector<double> z_st_lo = {3.18, 0.0, -1.0};  // base_u ~ 0.077
+  const std::vector<double> z_st_hi = {3.10, 0.0, -1.0};  // base_u ~ 0.082
+  const auto p_st_lo = plan_zero_token_tournament(log_softmax_vec(z_st_lo), z_st_lo, {}, 0.52, {}, cfg, 0.88);
+  const auto p_st_hi = plan_zero_token_tournament(log_softmax_vec(z_st_hi), z_st_hi, {}, 0.52, {}, cfg, 0.88);
+  assert(p_st_lo.should_escalate && p_st_hi.should_escalate);
+  assert(p_st_lo.duel_beta_scale > 0.90 && std::abs(p_st_hi.duel_beta_scale - p_st_lo.duel_beta_scale) < 0.08);
+
   // 2. Pass-1 / Duel JS-divergence confidence tempering (strictly argmax-invariant):
   const std::vector<double> base_lp = log_softmax_vec(std::vector<double>{3.0, 0.0, -3.0});
   const std::vector<std::vector<size_t>> perms = {{0u, 1u}, {1u, 0u}};
