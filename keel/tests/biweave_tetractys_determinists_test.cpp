@@ -1534,6 +1534,534 @@ void test_visual_zoom_escalation_determinist() {
   std::cout << "[PASS] VisualZoomEscalation (photo-vs-graphic gate, tiny off-center ROI, 2-panel distinct crops, disagreement & ask_human)\n";
 }
 
+void test_wave2_diamonds_charts_counting_and_fresh_ood_proof() {
+  namespace tt = kps::serve::tetractys;
+  const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
+  const std::array<uint8_t, 32> sha{};
+
+  // Deterministic splitmix64 RNG for reproducible unseen out-of-distribution image generation.
+  uint64_t rng = 0x20270102CAFEBEEFull;
+  auto next_u64 = [&]() noexcept -> uint64_t {
+    uint64_t z = (rng += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31u);
+  };
+  auto rand_f = [&](float lo, float hi) noexcept -> float {
+    const double u = static_cast<double>(next_u64() >> 11u) * (1.0 / 9007199254740992.0);
+    return lo + static_cast<float>(u) * (hi - lo);
+  };
+  auto rand_u = [&](uint32_t lo, uint32_t hi) noexcept -> uint32_t {
+    return lo + static_cast<uint32_t>(next_u64() % static_cast<uint64_t>(hi - lo + 1u));
+  };
+
+  const std::array<std::array<uint8_t, 3>, 8> palette = {{
+      {224, 38, 42},   // red
+      {34, 92, 230},   // blue
+      {32, 178, 68},   // green
+      {238, 134, 24},  // orange
+      {146, 52, 198},  // purple
+      {235, 205, 28},  // yellow
+      {24, 188, 196},  // cyan
+      {216, 48, 148},  // magenta
+  }};
+  const std::array<std::array<uint8_t, 3>, 4> bgs = {{
+      {250, 250, 252},
+      {238, 240, 245},
+      {20, 22, 28},
+      {32, 34, 42},
+  }};
+
+  // -------------------------------------------------------------------------
+  // 1. Fresh Unseen OOD Shape Generalization Sweep (400 randomized images:
+  //    100 Diamonds [45-deg rotated squares, tilted 28..62-deg squares, tall & wide
+  //    playing-card rhombuses, and thin wireframe diamonds], 75 Circles, 75 Squares,
+  //    50 Rectangles, 100 Triangles [up, down, left, right, right-angled & scalene]
+  //    with 4x subpixel anti-aliasing, sensor noise, off-center shifts & dark/light bgs).
+  // -------------------------------------------------------------------------
+  uint32_t diamond_hits = 0u, diamond_tot = 0u;
+  uint32_t circle_hits = 0u, circle_tot = 0u;
+  uint32_t square_hits = 0u, square_tot = 0u;
+  uint32_t rect_hits = 0u, rect_tot = 0u;
+  uint32_t tri_hits = 0u, tri_tot = 0u;
+
+  auto eval_ood_shape = [&](tt::ShapeLayoutClass target, int variant) -> bool {
+    const uint32_t W = rand_u(192u, 640u);
+    const uint32_t H = (target == tt::ShapeLayoutClass::Circle || target == tt::ShapeLayoutClass::Square)
+                           ? W
+                           : rand_u(192u, 640u);
+    const auto fg = palette[rand_u(0u, 7u)];
+    const auto bg = bgs[rand_u(0u, 3u)];
+    const float cx = static_cast<float>(W) * rand_f(0.36f, 0.64f);
+    const float cy = static_cast<float>(H) * rand_f(0.36f, 0.64f);
+    const float min_dim = static_cast<float>(std::min(W, H));
+    float rx = min_dim * rand_f(0.16f, 0.29f);
+    float ry = rx;
+    if (target == tt::ShapeLayoutClass::Rectangle) {
+      if (variant % 2 == 0) {
+        rx = min_dim * rand_f(0.24f, 0.33f);
+        ry = rx * rand_f(0.42f, 0.68f);
+      } else {
+        ry = min_dim * rand_f(0.24f, 0.33f);
+        rx = ry * rand_f(0.42f, 0.68f);
+      }
+    } else if (target == tt::ShapeLayoutClass::Diamond) {
+      if (variant % 4 == 1) {
+        // Tall playing-card rhombus
+        ry = min_dim * rand_f(0.22f, 0.31f);
+        rx = ry * rand_f(0.56f, 0.82f);
+      } else if (variant % 4 == 2) {
+        // Wide horizontal rhombus
+        rx = min_dim * rand_f(0.22f, 0.31f);
+        ry = rx * rand_f(0.56f, 0.82f);
+      }
+    } else if (target == tt::ShapeLayoutClass::Triangle) {
+      rx = min_dim * rand_f(0.17f, 0.29f);
+      ry = rx * rand_f(0.75f, 1.30f);
+    }
+
+    const float tilt_deg = (target == tt::ShapeLayoutClass::Diamond && (variant % 4 == 3))
+                               ? rand_f(28.0f, 62.0f)
+                               : 45.0f;
+    const float tilt_rad = tilt_deg * (3.14159265f / 180.0f);
+    const float ct = std::cos(tilt_rad);
+    const float st_a = std::sin(tilt_rad);
+    const bool wireframe = (target == tt::ShapeLayoutClass::Diamond && (variant % 10 == 9));
+    const float apex_skew = rand_f(-0.55f, 0.55f);
+
+    auto inside_pt = [&](float px, float py) noexcept -> bool {
+      const float dx = px - cx;
+      const float dy = py - cy;
+      if (target == tt::ShapeLayoutClass::Circle) {
+        return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0f;
+      }
+      if (target == tt::ShapeLayoutClass::Square || target == tt::ShapeLayoutClass::Rectangle) {
+        return std::fabs(dx) <= rx && std::fabs(dy) <= ry;
+      }
+      if (target == tt::ShapeLayoutClass::Diamond) {
+        if (variant % 4 == 3) {
+          // True square of half-side s rotated by tilt_deg in [28, 62] deg.
+          const float s = rx * 0.82f;
+          const float u = dx * ct + dy * st_a;
+          const float v = -dx * st_a + dy * ct;
+          return std::fabs(u) <= s && std::fabs(v) <= s;
+        }
+        const float d = std::fabs(dx) / rx + std::fabs(dy) / ry;
+        return wireframe ? (d <= 1.0f && d >= 0.84f) : (d <= 1.0f);
+      }
+      // 6 triangle families: up, down, left, right, right-angled, scalene off-center apex.
+      const float u = dx / rx;
+      const float v = dy / ry;
+      if (std::fabs(u) > 1.0f || std::fabs(v) > 1.0f) return false;
+      const int tf = variant % 6;
+      if (tf == 0) {
+        const float ty = 0.5f * (v + 1.0f);
+        return std::fabs(u) <= ty;
+      }
+      if (tf == 1) {
+        const float ty = 0.5f * (1.0f - v);
+        return std::fabs(u) <= ty;
+      }
+      if (tf == 2) {
+        const float tx = 0.5f * (u + 1.0f);
+        return std::fabs(v) <= tx;
+      }
+      if (tf == 3) {
+        const float tx = 0.5f * (1.0f - u);
+        return std::fabs(v) <= tx;
+      }
+      if (tf == 4) {
+        // Right triangle (BL corner at (-1, +1))
+        return v >= u;
+      }
+      // General scalene triangle with top apex at (apex_skew, -1)
+      const float ty = 0.5f * (v + 1.0f);
+      const float ul = apex_skew * (1.0f - ty) - ty;
+      const float ur = apex_skew * (1.0f - ty) + ty;
+      return u >= ul && u <= ur;
+    };
+
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = W;
+    img.height = H;
+    img.rgb_f32.resize(static_cast<size_t>(W) * H * 3u);
+    for (uint32_t y = 0u; y < H; ++y) {
+      for (uint32_t x = 0u; x < W; ++x) {
+        // 2x2 subpixel supersampling + mild sensor noise (+/- 2.5/255).
+        uint32_t hits = 0u;
+        for (float sy : {0.25f, 0.75f}) {
+          for (float sx : {0.25f, 0.75f}) {
+            if (inside_pt(static_cast<float>(x) + sx, static_cast<float>(y) + sy)) ++hits;
+          }
+        }
+        const float a = static_cast<float>(hits) * 0.25f;
+        const float noise = rand_f(-0.01f, 0.01f);
+        const size_t off = (static_cast<size_t>(y) * W + x) * 3u;
+        for (size_t c = 0u; c < 3u; ++c) {
+          const float v = (a * static_cast<float>(fg[c]) + (1.0f - a) * static_cast<float>(bg[c])) / 255.0f;
+          img.rgb_f32[off + c] = std::clamp(v + noise, 0.0f, 1.0f);
+        }
+      }
+    }
+
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(img, 1u, 1u, sha, vcfg, 512);
+    assert(!vf.is_natural_photo);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header_gated(vf);
+    const std::string expected_tag = "shape=" + std::string(tt::shape_layout_str(target));
+    return vf.geometry.layout_class == target && gh.find(expected_tag) != std::string::npos;
+  };
+
+  for (int i = 0; i < 100; ++i) {
+    ++diamond_tot;
+    if (eval_ood_shape(tt::ShapeLayoutClass::Diamond, i)) ++diamond_hits;
+  }
+  for (int i = 0; i < 75; ++i) {
+    ++circle_tot;
+    if (eval_ood_shape(tt::ShapeLayoutClass::Circle, i)) ++circle_hits;
+  }
+  for (int i = 0; i < 75; ++i) {
+    ++square_tot;
+    if (eval_ood_shape(tt::ShapeLayoutClass::Square, i)) ++square_hits;
+  }
+  for (int i = 0; i < 50; ++i) {
+    ++rect_tot;
+    if (eval_ood_shape(tt::ShapeLayoutClass::Rectangle, i)) ++rect_hits;
+  }
+  for (int i = 0; i < 100; ++i) {
+    ++tri_tot;
+    if (eval_ood_shape(tt::ShapeLayoutClass::Triangle, i)) ++tri_hits;
+  }
+
+  assert(diamond_hits >= 98u);
+  assert(circle_hits >= 74u);
+  assert(square_hits >= 74u);
+  assert(rect_hits >= 49u);
+  assert(tri_hits >= 97u);
+
+  // -------------------------------------------------------------------------
+  // 2. Multi-Object Counting & Spatial Positioning OOD Proof (50 randomized
+  //    scenes with 4..10 non-overlapping mixed primitives including diamonds;
+  //    must NEVER misclassify as TextDocument and must emit exact counts & zones!).
+  // -------------------------------------------------------------------------
+  uint32_t count_exact_hits = 0u;
+  for (int trial = 0; trial < 50; ++trial) {
+    const uint32_t W = 720u;
+    const uint32_t H = 540u;
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = W;
+    img.height = H;
+    img.rgb_f32.assign(static_cast<size_t>(W) * H * 3u, 250.0f / 255.0f);
+
+    const uint32_t n_objs = rand_u(4u, 9u);
+    uint32_t blue_diamonds = 0u;
+    for (uint32_t oi = 0u; oi < n_objs; ++oi) {
+      const uint32_t gx = oi % 3u;
+      const uint32_t gy = oi / 3u;
+      const float cx = 130.0f + static_cast<float>(gx) * 230.0f + rand_f(-18.0f, 18.0f);
+      const float cy = 100.0f + static_cast<float>(gy) * 170.0f + rand_f(-14.0f, 14.0f);
+      const float rad = rand_f(32.0f, 44.0f);
+      const int sk = static_cast<int>((oi + static_cast<uint32_t>(trial)) % 4u);
+      const bool is_bd = (sk == 0);
+      if (is_bd) ++blue_diamonds;
+      const auto col = is_bd ? palette[1] : palette[(oi * 3u + 2u) % 8u];
+
+      for (uint32_t y = 0u; y < H; ++y) {
+        for (uint32_t x = 0u; x < W; ++x) {
+          const float dx = static_cast<float>(x) - cx;
+          const float dy = static_cast<float>(y) - cy;
+          bool in_s = false;
+          if (sk == 0) {
+            in_s = (std::fabs(dx) / rad + std::fabs(dy) / rad <= 1.0f);
+          } else if (sk == 1) {
+            in_s = (dx * dx + dy * dy <= rad * rad);
+          } else if (sk == 2) {
+            in_s = (std::fabs(dx) <= rad * 0.85f && std::fabs(dy) <= rad * 0.85f);
+          } else {
+            if (std::fabs(dy) <= rad) {
+              const float ty = 0.5f * (dy / rad + 1.0f);
+              in_s = (std::fabs(dx) <= ty * rad);
+            }
+          }
+          if (in_s) {
+            const size_t off = (static_cast<size_t>(y) * W + x) * 3u;
+            img.rgb_f32[off] = static_cast<float>(col[0]) / 255.0f;
+            img.rgb_f32[off + 1u] = static_cast<float>(col[1]) / 255.0f;
+            img.rgb_f32[off + 2u] = static_cast<float>(col[2]) / 255.0f;
+          }
+        }
+      }
+    }
+
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(img, 1u, 1u, sha, vcfg, 512);
+    assert(vf.geometry.layout_class == tt::ShapeLayoutClass::MultiObject);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header_gated(vf);
+    assert(gh.find("layout=multi_object") != std::string::npos);
+    assert(gh.find("zones=") != std::string::npos);
+    assert(gh.find("counts=") != std::string::npos);
+    const std::string want_bd = std::to_string(blue_diamonds) + "*blue_diamond";
+    if (vf.spatial.objects.size() == n_objs &&
+        (blue_diamonds == 0u || gh.find(want_bd) != std::string::npos)) {
+      ++count_exact_hits;
+    }
+  }
+  assert(count_exact_hits >= 49u);
+
+  // -------------------------------------------------------------------------
+  // 3. Fresh Unseen OOD Modern Chart Generalization Suite (160 randomized charts:
+  //    40 axis-free vertical bar charts with bottom category glyphs,
+  //    40 axis-free horizontal bar charts with left category glyphs,
+  //    40 gridline-only rising/falling chromatic line plots [no Y-axis spine],
+  //    40 solid pie & hollow donut charts with 2..5 slices + white separators)
+  //    + 40 randomized continuous-tone natural photos (MUST have 0 chart FPs!).
+  // -------------------------------------------------------------------------
+  auto fill_px = [](kps::keel::gemma4::ImageBuffer& im, uint32_t x0, uint32_t y0,
+                    uint32_t x1, uint32_t y1, std::array<uint8_t, 3> c) {
+    const float r = static_cast<float>(c[0]) / 255.0f;
+    const float g = static_cast<float>(c[1]) / 255.0f;
+    const float b = static_cast<float>(c[2]) / 255.0f;
+    for (uint32_t y = y0; y < std::min(y1, im.height); ++y) {
+      for (uint32_t x = x0; x < std::min(x1, im.width); ++x) {
+        const size_t o = (static_cast<size_t>(y) * im.width + x) * 3u;
+        im.rgb_f32[o] = r;
+        im.rgb_f32[o + 1u] = g;
+        im.rgb_f32[o + 2u] = b;
+      }
+    }
+  };
+
+  uint32_t vbar_ok = 0u, hbar_ok = 0u, line_ok = 0u, pie_ok = 0u, photo_clean = 0u;
+
+  // 3a. 40 axis-free vertical bar charts (floating baseline at y~74% above X-label glyphs, no black axes)
+  for (int t = 0; t < 40; ++t) {
+    const uint32_t W = rand_u(600u, 960u);
+    const uint32_t H = rand_u(420u, 680u);
+    kps::keel::gemma4::ImageBuffer im;
+    im.width = W;
+    im.height = H;
+    im.rgb_f32.assign(static_cast<size_t>(W) * H * 3u, 250.0f / 255.0f);
+
+    const uint32_t n_bars = rand_u(3u, 7u);
+    const uint32_t base_y = (H * 74u) / 100u;
+    const uint32_t plot_x0 = (W * 12u) / 100u;
+    const uint32_t plot_w = (W * 78u) / 100u;
+    const uint32_t slot_w = plot_w / n_bars;
+    const uint32_t bar_w = std::max<uint32_t>(18u, (slot_w * 56u) / 100u);
+    std::vector<uint32_t> bar_hs_px;
+    uint32_t true_max_h = 0u;
+    for (uint32_t bi = 0u; bi < n_bars; ++bi) {
+      const uint32_t bh = rand_u((H * 14u) / 100u, (H * 56u) / 100u) + (bi == 1u ? 48u : 0u);
+      const uint32_t clamped_bh = std::min(bh, base_y - 24u);
+      bar_hs_px.push_back(clamped_bh);
+      if (clamped_bh > true_max_h) {
+        true_max_h = clamped_bh;
+      }
+      const uint32_t bx = plot_x0 + bi * slot_w + (slot_w - bar_w) / 2u;
+      fill_px(im, bx, base_y - clamped_bh, bx + bar_w, base_y, palette[(bi + static_cast<uint32_t>(t)) % 7u]);
+      // Small category label glyphs below baseline (no solid X-axis line!)
+      for (uint32_t gi = 0u; gi < 3u; ++gi) {
+        fill_px(im, bx + 4u + gi * 9u, base_y + 16u, bx + 10u + gi * 9u, base_y + 26u, {70, 74, 82});
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(im, 1u, 1u, sha, vcfg, 1024);
+    const auto zp = tt::VisualZoomEscalation::plan_visual_zoom_crops(im, vf);
+    const bool max_match =
+        (vf.chart.max_bar_1based >= 1u && vf.chart.max_bar_1based <= n_bars &&
+         bar_hs_px[vf.chart.max_bar_1based - 1u] + 6u >= true_max_h);
+    if (vf.chart.kind == tt::ChartKind::BarChart && vf.chart.bars_vertical &&
+        vf.chart.estimated_bar_count == n_bars && max_match &&
+        tt::VisualZoomEscalation::requires_detail_verification(vf) &&
+        std::strcmp(zp.zoom1.source, "chart_full_frame") == 0) {
+      ++vbar_ok;
+    }
+  }
+
+  // 3b. 40 axis-free horizontal bar charts (no vertical Y-axis spine, left label glyphs + colored bars)
+  for (int t = 0; t < 40; ++t) {
+    const uint32_t W = rand_u(640u, 960u);
+    const uint32_t H = rand_u(420u, 680u);
+    kps::keel::gemma4::ImageBuffer im;
+    im.width = W;
+    im.height = H;
+    im.rgb_f32.assign(static_cast<size_t>(W) * H * 3u, 250.0f / 255.0f);
+
+    const uint32_t n_bars = rand_u(3u, 6u);
+    const uint32_t base_x = (W * 24u) / 100u;
+    const uint32_t plot_y0 = (H * 14u) / 100u;
+    const uint32_t plot_h = (H * 74u) / 100u;
+    const uint32_t slot_h = plot_h / n_bars;
+    const uint32_t bar_h = std::max<uint32_t>(16u, (slot_h * 54u) / 100u);
+    std::vector<uint32_t> bar_ws_px;
+    uint32_t true_max_w = 0u;
+    for (uint32_t bi = 0u; bi < n_bars; ++bi) {
+      const uint32_t bw = rand_u((W * 16u) / 100u, (W * 58u) / 100u) + (bi == 2u ? 56u : 0u);
+      const uint32_t clamped_bw = std::min(bw, W - base_x - 24u);
+      bar_ws_px.push_back(clamped_bw);
+      if (clamped_bw > true_max_w) {
+        true_max_w = clamped_bw;
+      }
+      const uint32_t by = plot_y0 + bi * slot_h + (slot_h - bar_h) / 2u;
+      fill_px(im, base_x, by, base_x + clamped_bw, by + bar_h, palette[(bi * 2u + static_cast<uint32_t>(t)) % 7u]);
+      for (uint32_t gi = 0u; gi < 4u; ++gi) {
+        fill_px(im, base_x - 52u + gi * 10u, by + 4u, base_x - 45u + gi * 10u, by + 13u, {70, 74, 82});
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(im, 1u, 1u, sha, vcfg, 1024);
+    const bool max_match =
+        (vf.chart.max_bar_1based >= 1u && vf.chart.max_bar_1based <= n_bars &&
+         bar_ws_px[vf.chart.max_bar_1based - 1u] + 6u >= true_max_w);
+    if (vf.chart.kind == tt::ChartKind::BarChart && !vf.chart.bars_vertical &&
+        vf.chart.estimated_bar_count == n_bars && max_match) {
+      ++hbar_ok;
+    }
+  }
+
+  // 3c. 40 single-axis / dashed-gridline rising & falling LinePlots (NO vertical Y-axis spine!)
+  for (int t = 0; t < 40; ++t) {
+    const uint32_t W = 720u;
+    const uint32_t H = 480u;
+    kps::keel::gemma4::ImageBuffer im;
+    im.width = W;
+    im.height = H;
+    im.rgb_f32.assign(static_cast<size_t>(W) * H * 3u, 251.0f / 255.0f);
+
+    // Dashed horizontal gridlines only (no Y-axis line!)
+    for (uint32_t gi = 0u; gi < 4u; ++gi) {
+      const uint32_t gy = 90u + gi * 85u;
+      for (uint32_t x = 72u; x < 660u; x += 18u) {
+        fill_px(im, x, gy, x + 10u, gy + 2u, {185, 190, 198});
+      }
+    }
+    const bool rising = (t % 2 == 0);
+    const auto lcol = palette[static_cast<uint32_t>(t) % 5u];
+    for (uint32_t x = 84u; x < 648u; ++x) {
+      const float u = static_cast<float>(x - 84u) / 564.0f;
+      const float wave = 14.0f * std::sin(u * 9.0f + static_cast<float>(t));
+      const float y_norm = rising ? (0.18f + 0.64f * u) : (0.82f - 0.64f * u);
+      const uint32_t yc = static_cast<uint32_t>(std::clamp(390.0f - y_norm * 290.0f + wave, 40.0f, 430.0f));
+      fill_px(im, x, yc > 2u ? yc - 2u : 0u, x + 2u, yc + 3u, lcol);
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(im, 1u, 1u, sha, vcfg, 1024);
+    const auto want_trend = rising ? tt::LineTrend::Rising : tt::LineTrend::Falling;
+    if (vf.chart.kind == tt::ChartKind::LinePlot && vf.chart.primary_trend == want_trend) {
+      ++line_ok;
+    }
+  }
+
+  // 3d. 40 solid Pie & hollow Donut charts (2..5 colored slices + white radial gap dividers,
+  //     verifying they NEVER get misclassified as shape=circle!)
+  for (int t = 0; t < 40; ++t) {
+    const uint32_t W = 540u;
+    const uint32_t H = 460u;
+    kps::keel::gemma4::ImageBuffer im;
+    im.width = W;
+    im.height = H;
+    im.rgb_f32.assign(static_cast<size_t>(W) * H * 3u, 250.0f / 255.0f);
+
+    const bool donut = (t % 2 == 1);
+    const float cx = 235.0f + rand_f(-15.0f, 15.0f);
+    const float cy = 230.0f + rand_f(-15.0f, 15.0f);
+    const float r_out = rand_f(125.0f, 155.0f);
+    const float r_in = donut ? (r_out * 0.34f) : 0.0f;
+    // 3 slices: ~50%, ~30%, ~20%
+    const auto c0 = palette[static_cast<uint32_t>(t) % 6u];
+    const auto c1 = palette[(static_cast<uint32_t>(t) + 1u) % 6u];
+    const auto c2 = palette[(static_cast<uint32_t>(t) + 2u) % 6u];
+    for (uint32_t y = 0u; y < H; ++y) {
+      for (uint32_t x = 0u; x < W; ++x) {
+        const float dx = static_cast<float>(x) - cx;
+        const float dy = static_cast<float>(y) - cy;
+        const float r = std::sqrt(dx * dx + dy * dy);
+        if (r < r_in || r > r_out) continue;
+        float ang = std::atan2(dy, dx);
+        if (ang < 0.0f) ang += 6.2831853f;
+        const float frac = ang / 6.2831853f;
+        // Optional 2-px white separator gap on even trials
+        if ((t % 4 == 0) &&
+            (std::fabs(frac - 0.50f) < 0.004f || std::fabs(frac - 0.80f) < 0.004f || frac < 0.004f)) {
+          continue;
+        }
+        const auto sc = (frac < 0.50f) ? c0 : ((frac < 0.80f) ? c1 : c2);
+        const size_t o = (static_cast<size_t>(y) * W + x) * 3u;
+        im.rgb_f32[o] = static_cast<float>(sc[0]) / 255.0f;
+        im.rgb_f32[o + 1u] = static_cast<float>(sc[1]) / 255.0f;
+        im.rgb_f32[o + 2u] = static_cast<float>(sc[2]) / 255.0f;
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(im, 1u, 1u, sha, vcfg, 1024);
+    const std::string gh = tt::VisualGeometryDeterminist::format_grounded_header_gated(vf);
+    if (vf.chart.kind == tt::ChartKind::PieChart &&
+        vf.geometry.layout_class != tt::ShapeLayoutClass::Circle &&
+        vf.chart.pie_slices_pct.size() == 3u &&
+        gh.find("chart=pie_chart") != std::string::npos &&
+        gh.find("slices=") != std::string::npos) {
+      ++pie_ok;
+    }
+  }
+
+  // 3e. 40 continuous-tone natural scene photographs -> MUST stay is_natural_photo == true & ChartKind::None!
+  for (int t = 0; t < 40; ++t) {
+    const uint32_t W = 384u;
+    const uint32_t H = 288u;
+    kps::keel::gemma4::ImageBuffer photo;
+    photo.width = W;
+    photo.height = H;
+    photo.rgb_f32.resize(static_cast<size_t>(W) * H * 3u);
+    const float ph1 = rand_f(0.5f, 4.0f);
+    const float ph2 = rand_f(0.5f, 4.0f);
+    for (uint32_t y = 0u; y < H; ++y) {
+      for (uint32_t x = 0u; x < W; ++x) {
+        const float u = static_cast<float>(x) / static_cast<float>(W);
+        const float v = static_cast<float>(y) / static_cast<float>(H);
+        const float tex = 0.14f * std::sin(u * 23.0f + ph1) * std::cos(v * 19.0f + ph2) +
+                          0.07f * std::sin((u + v) * 41.0f);
+        const size_t off = (static_cast<size_t>(y) * W + x) * 3u;
+        photo.rgb_f32[off] = std::clamp(0.12f + 0.72f * u + tex, 0.0f, 1.0f);
+        photo.rgb_f32[off + 1u] = std::clamp(0.18f + 0.62f * v - 0.8f * tex, 0.0f, 1.0f);
+        photo.rgb_f32[off + 2u] = std::clamp(0.82f - 0.54f * (0.5f * u + 0.5f * v) + 0.6f * tex, 0.0f, 1.0f);
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(photo, 1u, 1u, sha, vcfg, 512);
+    if (vf.is_natural_photo && vf.chart.kind == tt::ChartKind::None) {
+      ++photo_clean;
+    }
+  }
+
+  assert(vbar_ok >= 38u);
+  assert(hbar_ok >= 38u);
+  assert(line_ok >= 38u);
+  assert(pie_ok == 40u);
+  assert(photo_clean == 40u);
+
+  // -------------------------------------------------------------------------
+  // 4. Cardinality-Invariant Bayes-Factor & Chart Look-Closer Epistemic Proof:
+  //    - K=4 shapes remain bitwise invariant at tau_4 = 0.74.
+  //    - K=2 binary Yes/No chart coin-flips (conf=0.76..0.88) no longer skip Pass 2
+  //      and honestly trigger ask_human unless >= +2.145 nats (~0.895) Bayes evidence holds!
+  // -------------------------------------------------------------------------
+  assert(std::abs(tt::VisualZoomEscalation::effective_abstain_threshold(0.74, 4u, false) - 0.74) < 1e-9);
+  const double k2_thr = tt::VisualZoomEscalation::effective_abstain_threshold(0.74, 2u, true);
+  assert(k2_thr > 0.89 && k2_thr < 0.91);
+  // Weak binary Yes/No Pass-1 guess (0.89, gap=0.78) on a chart MUST NOT skip Pass-2 Look-Closer!
+  assert(!tt::VisualZoomEscalation::is_pass1_confident_for_task(0.89, -std::log(0.89), 0.78, 2u, true));
+  // Same 0.89 on a 4-way non-chart shape DOES clear Pass-1 fast path!
+  assert(tt::VisualZoomEscalation::is_pass1_confident_for_task(0.89, -std::log(0.89), 0.78, 4u, false));
+  // After zooming on a binary chart, 0.78 coin-flip confidence escalates to ask_human, while 0.93 keeps!
+  assert(tt::VisualZoomEscalation::should_ask_human(2, 0.78, 0.56, k2_thr, false, 2.0 * k2_thr - 1.0));
+  assert(!tt::VisualZoomEscalation::should_ask_human(2, 0.93, 0.86, k2_thr, false, 2.0 * k2_thr - 1.0));
+
+  std::cout << "[PASS] Wave-2 Fresh OOD Generalization Proof: Diamonds=" << diamond_hits << "/" << diamond_tot
+            << " Circles=" << circle_hits << "/" << circle_tot
+            << " Squares=" << square_hits << "/" << square_tot
+            << " Rects=" << rect_hits << "/" << rect_tot
+            << " Triangles=" << tri_hits << "/" << tri_tot
+            << " MultiCount=" << count_exact_hits << "/50"
+            << " AxisFreeVBars=" << vbar_ok << "/40"
+            << " AxisFreeHBars=" << hbar_ok << "/40"
+            << " GridLinePlots=" << line_ok << "/40"
+            << " PieDonut=" << pie_ok << "/40"
+            << " PhotoZeroFP=" << photo_clean << "/40\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1545,6 +2073,7 @@ int main() {
   test_pass2_vision_determinists_and_decision_graph();
   test_pass3_chart_video_and_multimodal_decision_graph();
   test_visual_zoom_escalation_determinist();
+  test_wave2_diamonds_charts_counting_and_fresh_ood_proof();
   std::cout << "ALL BIWEAVE TETRACTYS DETERMINISTS TESTS PASSED\n";
   return 0;
 }

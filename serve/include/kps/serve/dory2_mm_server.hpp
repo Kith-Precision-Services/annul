@@ -1847,6 +1847,7 @@ class Dory2MmServer {
     const auto* answers = resp.get("answers") ? resp.get("answers")->as_object() : nullptr;
     if (!answers) return error_result(500, "decide pipeline returned no answers", "engine_error");
 
+    const bool include_diag = root.get_bool("include_diagnostics").value_or(false);
     std::string out = "{\"model\":" + nano_mm::json_quote(cfg_.model_alias) + ",\"answers\":{";
     bool first_a = true;
     for (const auto& qid : q_order) {
@@ -1921,6 +1922,23 @@ class Dory2MmServer {
                ",\"probabilities\":" + prob_json +
                ",\"confidence\":" + nano_mm::json_double(src.get_f64("confidence").value_or(0.0));
         append_visual_zoom_fields(out, src);
+        if (include_diag) {
+          if (const auto* diag = src.get("unknown_trade_diag"); diag && !diag->is_null()) {
+            out += ",\"unknown_trade_diag\":" + serialize_json_value(*diag);
+          }
+          if (src.get_bool("unknown_trade_graph_applied").value_or(false)) {
+            out += ",\"unknown_trade_graph_applied\":true";
+          }
+          if (src.get_bool("auto_ledger_applied").value_or(false)) {
+            out += ",\"auto_ledger_applied\":true";
+          }
+          if (src.get_bool("contender_duel_applied").value_or(false)) {
+            out += ",\"contender_duel_applied\":true";
+          }
+          if (src.get_bool("wide_fanout_cyclic_applied").value_or(false)) {
+            out += ",\"wide_fanout_cyclic_applied\":true";
+          }
+        }
         out += "}";
       }
     }
@@ -8288,6 +8306,14 @@ class Dory2MmServer {
         bool fewshot_debias_applied = false;
         bool auto_ledger_applied = false;
         bool unknown_trade_graph_applied = false;
+        size_t auto_ledger_clauses = 0u;
+        size_t utg_parsed_rules = 0u;
+        size_t utg_numeric_rules = 0u;
+        size_t utg_qual_rules = 0u;
+        size_t utg_level_rules = 0u;
+        size_t utg_pct_rules = 0u;
+        size_t utg_delta_rules = 0u;
+        const char* utg_gate_reason = "skipped";
         bool dory_json_preface_applied = false;
         bool choice_prior_debias_applied = false;
         bool wide_fanout_cyclic_applied = false;
@@ -8431,7 +8457,6 @@ class Dory2MmServer {
           }
 
           const std::string raw_state_for_tree = eff_state;
-          size_t auto_ledger_clauses = 0u;
 
           // Rank 2 + Rank 3: 100% label-free, domain-agnostic AutoClauseLedger +
           // Howard Hinnant civil-date spans + WorkedExampleDiff (strictly bitwise no-op
@@ -8470,17 +8495,33 @@ class Dory2MmServer {
           if (req_w2.auto_clause_ledger && fs_shots.empty() && !has_media &&
               keys.size() >= 2u && !raw_state_for_tree.empty()) {
             const std::string trimmed_raw = dory2_det::trim_ws(raw_state_for_tree);
-            if (!trimmed_raw.empty() && trimmed_raw.front() != '{') {
+            if (trimmed_raw.empty() || trimmed_raw.front() == '{') {
+              utg_gate_reason = "json_state";
+            } else {
               std::unordered_set<std::string> valid_key_set(keys.begin(), keys.end());
-              const auto parsed_utg = dory2_unknown_graph::parse_ordered_rules(eff_ask, valid_key_set);
-              size_t numeric_rule_count = 0u;
+              const auto parsed_utg =
+                  (auto_ledger_clauses == 0u)
+                      ? dory2_unknown_graph::parse_ordered_rules_with_options(eff_ask, pairs)
+                      : dory2_unknown_graph::parse_ordered_rules(eff_ask, valid_key_set);
+              utg_parsed_rules = parsed_utg.rules.size();
               for (const auto& r : parsed_utg.rules) {
-                if (dory2_unknown_graph::parse_numeric_bound(r.first).has_value()) {
-                  ++numeric_rule_count;
+                if (const auto b = dory2_unknown_graph::parse_numeric_bound(r.first)) {
+                  ++utg_numeric_rules;
+                  if (b->is_delta) ++utg_delta_rules;
+                  else if (b->is_pct) ++utg_pct_rules;
+                  else ++utg_level_rules;
+                } else {
+                  ++utg_qual_rules;
                 }
               }
-              if (!parsed_utg.empty() && numeric_rule_count >= 1u &&
-                  auto_ledger_clauses < numeric_rule_count) {
+              if (parsed_utg.empty()) {
+                utg_gate_reason = "no_ordered_rules";
+              } else if (utg_numeric_rules == 0u) {
+                utg_gate_reason = "no_numeric_rules";
+              } else if (auto_ledger_clauses >= utg_numeric_rules) {
+                utg_gate_reason = "covered_by_auto_ledger";
+              } else {
+                utg_gate_reason = "fired";
                 bool tree_err = false;
                 int tree_st = 200;
                 std::string tree_err_msg;
@@ -8537,6 +8578,10 @@ class Dory2MmServer {
                 }
               }
             }
+          } else if (!fs_shots.empty()) {
+            utg_gate_reason = "few_shot";
+          } else if (has_media) {
+            utg_gate_reason = "has_media";
           }
 
           // Rank 4: Optional pre-state causal focus header for genuinely long zero-shot DoryJson states
@@ -9128,11 +9173,19 @@ class Dory2MmServer {
           visual_zoom_passes = 1;
           auto u1 = vze::VisualZoomEscalation::compute_uncertainty(
               probs, tourney_diag_present ? std::optional<double>(tourney_soft_nll) : std::nullopt);
-          const bool pass1_clear =
-              vze::VisualZoomEscalation::is_confident(u1.conf, u1.soft_nll, u1.gap);
+          bool detail_verify = false;
+          kps::keel::gemma4::ImageBuffer zoom_src_img;
+          std::array<uint8_t, 32> zoom_sha{};
+          bool zoom_img_ok = false;
+          vze::VisualItemFacts vfacts_full{};
 
-          if (req_visual_zoom_escalation && !pass1_clear) {
-            // Decode first image payload once for pure-physics crop planning.
+          const bool ultra_clear_p1 =
+              (u1.conf >= 0.955 &&
+               u1.soft_nll <= vze::VisualZoomEscalation::kConfidentNllMax &&
+               u1.gap >= vze::VisualZoomEscalation::kConfidentGapMin);
+
+          if (req_visual_zoom_escalation && !ultra_clear_p1) {
+            // Decode first image payload once for pure-physics detail-verification & crop planning.
             const kps::keel::gemma4::MediaInputPayload* first_img_payload = nullptr;
             for (const auto& mp : media.payloads) {
               if (mp.kind == kps::keel::dory2::MediaKind::Image) {
@@ -9140,9 +9193,6 @@ class Dory2MmServer {
                 break;
               }
             }
-            kps::keel::gemma4::ImageBuffer zoom_src_img;
-            std::array<uint8_t, 32> zoom_sha{};
-            bool zoom_img_ok = false;
             if (first_img_payload != nullptr) {
               int zst = 200;
               std::string zerr;
@@ -9167,98 +9217,111 @@ class Dory2MmServer {
                 }
               }
             }
-
             if (zoom_img_ok) {
               const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
-              const auto vfacts_full = vze::VisualGeometryDeterminist::analyze_pre_resize(
+              vfacts_full = vze::VisualGeometryDeterminist::analyze_pre_resize(
                   zoom_src_img, 1u, 1u, zoom_sha, vcfg, std::max<int32_t>(64, cfg_.vision_max_tokens));
-              const auto zplan =
-                  vze::VisualZoomEscalation::plan_visual_zoom_crops(zoom_src_img, vfacts_full);
-              if (zplan.valid) {
-                std::string z_state;
-                std::string z_ferr;
-                if (!nano_mm::apply_structured_facts(state_raw, q.get("facts"), z_state, z_ferr)) {
-                  z_state = state_raw;
-                }
-                const bool z_sandwich = nano_mm::should_sandwich_ask(
-                    cfg_.sandwich_ask, req_sandwich_ask, z_state, true);
+              detail_verify = vze::VisualZoomEscalation::requires_detail_verification(vfacts_full);
+            }
+          }
 
-                // Build option pairs from keys + glosses for Pass 2 & Pass 3 zoom calls.
-                std::vector<std::pair<std::string, std::string>> z_pairs;
-                z_pairs.reserve(keys.size());
-                for (size_t i = 0u; i < keys.size(); ++i) {
-                  z_pairs.emplace_back(keys[i], (i < glosses.size()) ? glosses[i] : keys[i]);
-                }
+          const bool pass1_clear =
+              vze::VisualZoomEscalation::is_pass1_confident_for_task(
+                  u1.conf, u1.soft_nll, u1.gap, keys.size(), detail_verify);
 
-                // Pass 2 ("Not sure? Look closer" — Zoom 1: full-frame 512 high-res on whole-scene
-                // natural photos, or peak-saliency ROI crop at 512 on localized details!)
-                IngestedMediaState media_z1 = media;
-                const bool pass2_fullframe =
-                    vfacts_full.is_natural_photo && zplan.zoom1.area_ratio >= 0.55f;
-                if (!pass2_fullframe) {
-                  media_z1.visual_zoom_crop = zplan.zoom1.rect;
-                }
-                media_z1.visual_zoom_target_tokens = 512;
-                ChoiceRawOut z1_out;
-                int z1_st = 200;
-                std::string z1_err;
-                if (eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
-                                           z_state, ask, z_pairs, media_z1, loops,
-                                           z_sandwich, /*capture_last_hidden=*/false,
-                                           /*capture_l37_mean=*/false, http_req.transport_cancelled,
-                                           z1_out, z1_st, z1_err, req_prompt_format, {})) {
-                  max_input_tokens = std::max(max_input_tokens, z1_out.input_tokens);
-                  total_media_tokens = std::max(total_media_tokens, z1_out.media_tokens);
-                  total_cached_tokens += z1_out.cached_tokens;
-                  std::vector<double> z1_logits(keys.size(), 0.0);
-                  for (size_t i = 0u; i < keys.size(); ++i) z1_logits[i] = z1_out.raw_logits[i] / t_cal;
-                  const auto p2 = nano_mm::softmax_f64(z1_logits);
-                  const auto u2 = vze::VisualZoomEscalation::compute_uncertainty(p2);
-                  visual_zoom_p1_p2_disagree = (u1.top1_idx != u2.top1_idx);
-                  probs = vze::VisualZoomEscalation::fuse_inverse_uncertainty(
-                      probs, u1.soft_nll, p2, u2.soft_nll);
-                  const auto uf = vze::VisualZoomEscalation::compute_uncertainty(probs);
-                  best_i = uf.top1_idx;
-                  visual_zoom_passes = 2;
+          if (req_visual_zoom_escalation && !pass1_clear && zoom_img_ok) {
+            const auto zplan =
+                vze::VisualZoomEscalation::plan_visual_zoom_crops(zoom_src_img, vfacts_full);
+            if (zplan.valid) {
+              std::string z_state;
+              std::string z_ferr;
+              if (!nano_mm::apply_structured_facts(state_raw, q.get("facts"), z_state, z_ferr)) {
+                z_state = state_raw;
+              }
+              const bool z_sandwich = nano_mm::should_sandwich_ask(
+                  cfg_.sandwich_ask, req_sandwich_ask, z_state, true);
 
-                  // Disagreement escalation: if Pass 1 and Pass 2 disagree on top-1, ALWAYS look
-                  // closer again in Pass 3 even if one pass had moderate confidence!
-                  const bool pass2_clear =
-                      !visual_zoom_p1_p2_disagree &&
-                      (vze::VisualZoomEscalation::is_confident(uf.conf, uf.soft_nll, uf.gap) ||
-                       vze::VisualZoomEscalation::is_zoom1_solo_confident(u2.conf, u2.soft_nll));
+              // Build option pairs from keys + glosses for Pass 2 & Pass 3 zoom calls.
+              std::vector<std::pair<std::string, std::string>> z_pairs;
+              z_pairs.reserve(keys.size());
+              for (size_t i = 0u; i < keys.size(); ++i) {
+                z_pairs.emplace_back(keys[i], (i < glosses.size()) ? glosses[i] : keys[i]);
+              }
 
-                  // Pass 3 ("Still not sure? Look closer again" — tightest high-saliency detail
-                  // crop at 512 tokens + focused Top-2 contender duel!)
-                  if (!pass2_clear) {
-                    const size_t top_a = uf.top1_idx;
-                    const size_t top_b = uf.top2_idx;
-                    std::vector<std::pair<std::string, std::string>> duel_pairs = {
-                        z_pairs[top_a], z_pairs[top_b]};
-                    IngestedMediaState media_z2 = media;
-                    media_z2.visual_zoom_crop = pass2_fullframe ? zplan.zoom1.rect : zplan.zoom2.rect;
-                    media_z2.visual_zoom_target_tokens = 512;
-                    ChoiceRawOut z2_out;
-                    int z2_st = 200;
-                    std::string z2_err;
-                    if (eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
-                                               z_state, ask, duel_pairs, media_z2, loops,
-                                               z_sandwich, /*capture_last_hidden=*/false,
-                                               /*capture_l37_mean=*/false, http_req.transport_cancelled,
-                                               z2_out, z2_st, z2_err, req_prompt_format, {})) {
-                      max_input_tokens = std::max(max_input_tokens, z2_out.input_tokens);
-                      total_media_tokens = std::max(total_media_tokens, z2_out.media_tokens);
-                      total_cached_tokens += z2_out.cached_tokens;
-                      std::vector<double> d_logits = {
-                          z2_out.raw_logits[0] / t_cal, z2_out.raw_logits[1] / t_cal};
-                      const auto d_probs = nano_mm::softmax_f64(d_logits);
-                      const auto u3 = vze::VisualZoomEscalation::compute_uncertainty(d_probs);
-                      probs = vze::VisualZoomEscalation::fuse_top2_duel(
-                          probs, uf.soft_nll, top_a, top_b, d_probs[0], d_probs[1], u3.soft_nll);
-                      const auto u_fin = vze::VisualZoomEscalation::compute_uncertainty(probs);
-                      best_i = u_fin.top1_idx;
-                      visual_zoom_passes = 3;
-                    }
+              const int32_t zoom_target_tok =
+                  detail_verify
+                      ? std::clamp<int32_t>(cfg_.vision_max_tokens, 512, 1024)
+                      : 512;
+
+              // Pass 2 ("Not sure? Look closer" — Zoom 1: full-frame high-res on whole-scene
+              // natural photos, axis-preserving chart frame at up to 1024 tokens, or peak ROI crop!)
+              IngestedMediaState media_z1 = media;
+              const bool pass2_fullframe =
+                  vfacts_full.is_natural_photo && zplan.zoom1.area_ratio >= 0.55f;
+              if (!pass2_fullframe) {
+                media_z1.visual_zoom_crop = zplan.zoom1.rect;
+              }
+              media_z1.visual_zoom_target_tokens = zoom_target_tok;
+              ChoiceRawOut z1_out;
+              int z1_st = 200;
+              std::string z1_err;
+              if (eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                         z_state, ask, z_pairs, media_z1, loops,
+                                         z_sandwich, /*capture_last_hidden=*/false,
+                                         /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                         z1_out, z1_st, z1_err, req_prompt_format, {})) {
+                max_input_tokens = std::max(max_input_tokens, z1_out.input_tokens);
+                total_media_tokens = std::max(total_media_tokens, z1_out.media_tokens);
+                total_cached_tokens += z1_out.cached_tokens;
+                std::vector<double> z1_logits(keys.size(), 0.0);
+                for (size_t i = 0u; i < keys.size(); ++i) z1_logits[i] = z1_out.raw_logits[i] / t_cal;
+                const auto p2 = nano_mm::softmax_f64(z1_logits);
+                const auto u2 = vze::VisualZoomEscalation::compute_uncertainty(p2);
+                visual_zoom_p1_p2_disagree = (u1.top1_idx != u2.top1_idx);
+                probs = vze::VisualZoomEscalation::fuse_inverse_uncertainty(
+                    probs, u1.soft_nll, p2, u2.soft_nll);
+                const auto uf = vze::VisualZoomEscalation::compute_uncertainty(probs);
+                best_i = uf.top1_idx;
+                visual_zoom_passes = 2;
+
+                // Disagreement escalation: if Pass 1 and Pass 2 disagree on top-1, ALWAYS look
+                // closer again in Pass 3 even if one pass had moderate confidence!
+                const bool pass2_clear =
+                    !visual_zoom_p1_p2_disagree &&
+                    (vze::VisualZoomEscalation::is_pass1_confident_for_task(
+                         uf.conf, uf.soft_nll, uf.gap, keys.size(), detail_verify) ||
+                     (!detail_verify &&
+                      vze::VisualZoomEscalation::is_zoom1_solo_confident(u2.conf, u2.soft_nll)));
+
+                // Pass 3 ("Still not sure? Look closer again" — focused detail/axes crop + Top-2 duel!)
+                if (!pass2_clear) {
+                  const size_t top_a = uf.top1_idx;
+                  const size_t top_b = uf.top2_idx;
+                  std::vector<std::pair<std::string, std::string>> duel_pairs = {
+                      z_pairs[top_a], z_pairs[top_b]};
+                  IngestedMediaState media_z2 = media;
+                  media_z2.visual_zoom_crop = pass2_fullframe ? zplan.zoom1.rect : zplan.zoom2.rect;
+                  media_z2.visual_zoom_target_tokens = zoom_target_tok;
+                  ChoiceRawOut z2_out;
+                  int z2_st = 200;
+                  std::string z2_err;
+                  if (eval_dory2_choice_once(scope, scope_ns, allow_shared_cache, keeps,
+                                             z_state, ask, duel_pairs, media_z2, loops,
+                                             z_sandwich, /*capture_last_hidden=*/false,
+                                             /*capture_l37_mean=*/false, http_req.transport_cancelled,
+                                             z2_out, z2_st, z2_err, req_prompt_format, {})) {
+                    max_input_tokens = std::max(max_input_tokens, z2_out.input_tokens);
+                    total_media_tokens = std::max(total_media_tokens, z2_out.media_tokens);
+                    total_cached_tokens += z2_out.cached_tokens;
+                    std::vector<double> d_logits = {
+                        z2_out.raw_logits[0] / t_cal, z2_out.raw_logits[1] / t_cal};
+                    const auto d_probs = nano_mm::softmax_f64(d_logits);
+                    const auto u3 = vze::VisualZoomEscalation::compute_uncertainty(d_probs);
+                    probs = vze::VisualZoomEscalation::fuse_top2_duel(
+                        probs, uf.soft_nll, top_a, top_b, d_probs[0], d_probs[1], u3.soft_nll);
+                    const auto u_fin = vze::VisualZoomEscalation::compute_uncertainty(probs);
+                    best_i = u_fin.top1_idx;
+                    visual_zoom_passes = 3;
                   }
                 }
               }
@@ -9267,13 +9330,27 @@ class Dory2MmServer {
 
           const auto u_final = vze::VisualZoomEscalation::compute_uncertainty(probs);
           best_i = u_final.top1_idx;
-          const double eff_abstain_thr =
+          const double raw_abstain_thr =
               q_abstain.value_or(visual_zoom_passes >= 2 ? cfg_.visual_ask_human_threshold : 0.0);
+          const double eff_abstain_thr =
+              q_abstain.has_value()
+                  ? *q_abstain
+                  : vze::VisualZoomEscalation::effective_abstain_threshold(
+                        raw_abstain_thr, keys.size(), detail_verify);
+          const double eff_min_gap =
+              (keys.size() <= 2u && eff_abstain_thr > 0.0)
+                  ? std::max(vze::VisualZoomEscalation::kPass2PlusMinGap,
+                             2.0 * eff_abstain_thr - 1.0 - 1e-6)
+                  : vze::VisualZoomEscalation::kPass2PlusMinGap;
+          const double eff_disagree_min =
+              detail_verify ? std::max(vze::VisualZoomEscalation::kDisagreeConfMin,
+                                       std::min(0.95, eff_abstain_thr + 0.035))
+                            : std::max(vze::VisualZoomEscalation::kDisagreeConfMin, eff_abstain_thr);
           visual_zoom_ask_human =
               (eff_abstain_thr > 0.0 || visual_zoom_passes >= 2) &&
               vze::VisualZoomEscalation::should_ask_human(
                   visual_zoom_passes, u_final.conf, u_final.gap, eff_abstain_thr,
-                  visual_zoom_p1_p2_disagree);
+                  visual_zoom_p1_p2_disagree, eff_min_gap, eff_disagree_min);
         }
 
         const double best_p = std::max(probs[best_i], 0.0);
@@ -9300,6 +9377,16 @@ class Dory2MmServer {
         if (unknown_trade_graph_applied) {
           answers_json += ",\"unknown_trade_graph_applied\":true";
         }
+        answers_json += ",\"unknown_trade_diag\":{\"fired\":" +
+                        std::string(unknown_trade_graph_applied ? "true" : "false") +
+                        ",\"gate_reason\":" + nano_mm::json_quote(utg_gate_reason) +
+                        ",\"parsed_rules\":" + std::to_string(utg_parsed_rules) +
+                        ",\"numeric_rules\":" + std::to_string(utg_numeric_rules) +
+                        ",\"auto_ledger_clauses\":" + std::to_string(auto_ledger_clauses) +
+                        ",\"qual_rules\":" + std::to_string(utg_qual_rules) +
+                        ",\"level_rules\":" + std::to_string(utg_level_rules) +
+                        ",\"pct_rules\":" + std::to_string(utg_pct_rules) +
+                        ",\"delta_rules\":" + std::to_string(utg_delta_rules) + "}";
         if (dory_json_preface_applied) {
           answers_json += ",\"dory_json_preface_applied\":true";
         }

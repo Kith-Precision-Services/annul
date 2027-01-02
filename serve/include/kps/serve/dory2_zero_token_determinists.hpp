@@ -2372,7 +2372,7 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
   if (t == "purchase" || t == "purchased" || t == "order" || t == "ordered" ||
       t == "bought" || t == "buy" || t == "checkout" || t == "sale" ||
       t == "booked" || t == "book" || t == "booking" || t == "paid" ||
-      t == "invoiced" || t == "billed") {
+      t == "invoiced" || t == "billed" || t == "issued" || t == "charged") {
     return "purchase_date";
   }
   if (t == "ship" || t == "shipped" || t == "shipment" ||
@@ -2398,6 +2398,9 @@ inline void extract_pipe_table_facts(std::string_view text, ExtractedStateFacts&
       t == "start" || t == "launched" || t == "launch" || t == "rollout" ||
       t == "canary" || t == "soak" || t == "soaked" || t == "bake" || t == "baked") {
     return "deploy_start_date";
+  }
+  if (t == "refunded") {
+    return "refunded_date";
   }
   if (t == "member" || t == "joined" || t == "enrolled" || t == "activated" ||
       t == "opened" || t == "registered" || t == "manufactured") {
@@ -9105,6 +9108,31 @@ struct JsonMathResult {
   for (const auto& [mk, mv] : metrics->obj) {
     if (mk == "canary" || mk == "baseline" || mv.kind != JVal::Kind::Obj) continue;
     emit_pair_ratio(&mv, nullptr, mk + "_");
+    // Universal paired baseline/shipping vs candidate numeric comparison inside any metrics sub-object
+    // (e.g. `shipping_wer_pct` vs `candidate_wer_pct`, `baseline_cer_pct` vs `candidate_cer_pct`).
+    for (const auto& [fk, fv] : mv.obj) {
+      if (fv.kind != JVal::Kind::Num || !fv.num.valid) continue;
+      std::string_view base_pfx;
+      if (fk.starts_with("shipping_")) base_pfx = "shipping_";
+      else if (fk.starts_with("baseline_")) base_pfx = "baseline_";
+      else continue;
+      const std::string stem = fk.substr(base_pfx.size());
+      if (stem.empty()) continue;
+      const auto cand_v = mv.get_num("candidate_" + stem);
+      if (!cand_v || !cand_v->valid) continue;
+      const ExactRational diff = *cand_v - fv.num;
+      const bool is_pct_k = stem.ends_with("_pct") || stem.ends_with("_percent");
+      const std::string unit_s = is_pct_k ? " pp" : "";
+      std::string line = mk + "." + stem + ": candidate " + cand_v->format(4) +
+                         " vs " + std::string(base_pfx.substr(0u, base_pfx.size() - 1u)) + " " +
+                         fv.num.format(4) + " (delta=" + fmt_signed_rat(diff, 4) + unit_s;
+      if (fv.num > ExactRational(0)) {
+        const ExactRational rel = (diff * ExactRational(100)) / fv.num;
+        if (rel.valid) line += ", relative=" + fmt_signed_rat(rel, 2) + "%";
+      }
+      line += ")";
+      res.lines.push_back(std::move(line));
+    }
   }
 
   // 3. Homogeneous object-array sum ratios:
@@ -9312,6 +9340,72 @@ struct JsonMathResult {
       }
     }
   }
+  // Universal Evidence-vs-Claim exact percentage-change arithmetic check:
+  // When state contains `Evidence:` followed by `Claim:` with a percentage literal in Claim
+  // and exactly 2 distinct non-year positive numeric values in Evidence, emit both exact
+  // rational percentage changes so the model never miscomputes `(B - A) / A`.
+  if (opts.include_clause_ledger && json_math.lines.empty()) {
+    const std::string low_st = ascii_lower(target_state);
+    const size_t ev_pos = low_st.find("evidence:");
+    const size_t cl_pos = (ev_pos != std::string::npos) ? low_st.find("claim:", ev_pos + 9u) : std::string::npos;
+    if (ev_pos != std::string::npos && cl_pos != std::string::npos) {
+      const std::string_view ev_sv = target_state.substr(ev_pos + 9u, cl_pos - (ev_pos + 9u));
+      const std::string_view cl_sv = target_state.substr(cl_pos + 6u);
+      if (cl_sv.find('%') != std::string_view::npos ||
+          ascii_lower(cl_sv).find("percent") != std::string::npos) {
+        std::vector<ExactRational> ev_nums;
+        for (size_t i = 0u; i < ev_sv.size();) {
+          const char ch = ev_sv[i];
+          if (!std::isdigit(static_cast<unsigned char>(ch))) { ++i; continue; }
+          // Skip version numbers like `v5.1` or identifiers `x2`
+          if (i > 0u && (std::isalpha(static_cast<unsigned char>(ev_sv[i - 1u])) || ev_sv[i - 1u] == '_')) {
+            while (i < ev_sv.size() && (std::isdigit(static_cast<unsigned char>(ev_sv[i])) || ev_sv[i] == '.')) ++i;
+            continue;
+          }
+          size_t p = i;
+          bool dot = false;
+          std::string clean;
+          while (p < ev_sv.size()) {
+            const char c = ev_sv[p];
+            if (std::isdigit(static_cast<unsigned char>(c))) { clean.push_back(c); ++p; continue; }
+            if (c == '.' && !dot && p + 1u < ev_sv.size() && std::isdigit(static_cast<unsigned char>(ev_sv[p + 1u]))) {
+              dot = true; clean.push_back(c); ++p; continue;
+            }
+            if (c == ',' && p + 3u < ev_sv.size() &&
+                std::isdigit(static_cast<unsigned char>(ev_sv[p + 1u])) &&
+                std::isdigit(static_cast<unsigned char>(ev_sv[p + 2u])) &&
+                std::isdigit(static_cast<unsigned char>(ev_sv[p + 3u]))) {
+              ++p; continue;
+            }
+            break;
+          }
+          // Skip ISO dates like `2026-08-01`
+          if (p < ev_sv.size() && ev_sv[p] == '-') { i = p + 1u; continue; }
+          if (auto r = ExactRational::parse_decimal(clean); r && r->valid && *r > ExactRational(0)) {
+            const bool is_year = !dot && clean.size() == 4u &&
+                                 *r >= ExactRational(1900) && *r <= ExactRational(2100);
+            if (!is_year) ev_nums.push_back(*r);
+          }
+          i = p;
+        }
+        if (ev_nums.size() == 2u && ev_nums[0] != ev_nums[1]) {
+          const ExactRational d01 = ev_nums[1] - ev_nums[0];
+          const ExactRational r01 = (d01 * ExactRational(100)) / ev_nums[0];
+          const ExactRational d10 = ev_nums[0] - ev_nums[1];
+          const ExactRational r10 = (d10 * ExactRational(100)) / ev_nums[1];
+          if (r01.valid && r10.valid) {
+            json_math.lines.push_back(
+                "evidence_pct_change: " + ev_nums[0].format(4) + " -> " + ev_nums[1].format(4) +
+                " = " + detail_json_math::fmt_signed_rat(d01, 4) + " (" +
+                detail_json_math::fmt_signed_rat(r01, 2) + "%); " +
+                ev_nums[1].format(4) + " -> " + ev_nums[0].format(4) +
+                " = " + detail_json_math::fmt_signed_rat(d10, 4) + " (" +
+                detail_json_math::fmt_signed_rat(r10, 2) + "%)");
+          }
+        }
+      }
+    }
+  }
   if (tgt.quantities.empty() && tgt.booleans.empty() &&
       tgt.timestamps.empty() && example_states.empty() &&
       !res.sums_applied && json_math.lines.empty()) {
@@ -9346,6 +9440,39 @@ struct JsonMathResult {
       thresholds.insert(thresholds.end(),
                         std::make_move_iterator(opt_thrs.begin()),
                         std::make_move_iterator(opt_thrs.end()));
+    }
+
+    // Universal inline `Policy ... Request:` splitter: when the caller embeds the policy rules
+    // directly inside `target_state` before a `Request:` / `Case:` / `Submission:` section
+    // (leaving `ask` & `options` without numeric thresholds), split policy from request cleanly
+    // so exact civil-calendar & numeric bounds evaluate strictly on the request facts!
+    if (thresholds.empty()) {
+      const std::string low_st = ascii_lower(target_state);
+      const std::string trimmed_low = trim_ws(low_st);
+      if (trimmed_low.starts_with("policy") || trimmed_low.starts_with("rules")) {
+        size_t split_at = std::string::npos;
+        size_t delim_len = 0u;
+        for (std::string_view marker : {std::string_view("request:"), std::string_view("case:"),
+                                        std::string_view("submission:")}) {
+          const size_t pos = low_st.find(marker);
+          if (pos != std::string::npos && pos > 12u &&
+              (split_at == std::string::npos || pos < split_at)) {
+            split_at = pos;
+            delim_len = marker.size();
+          }
+        }
+        if (split_at != std::string::npos) {
+          const std::string_view pol_sv = target_state.substr(0u, split_at);
+          const std::string_view req_sv = target_state.substr(split_at + delim_len);
+          auto inline_thrs = extract_rubric_thresholds_segment(pol_sv, /*from_ask_flag=*/true);
+          if (!inline_thrs.empty()) {
+            thresholds = std::move(inline_thrs);
+            neutral_rubric.push_back('\n');
+            neutral_rubric.append(pol_sv);
+            tgt = extract_state_facts(req_sv);
+          }
+        }
+      }
     }
 
     // Rubric-Unique Lifecycle Anchor Discovery (for >= 3-timestamp states where `ask` names

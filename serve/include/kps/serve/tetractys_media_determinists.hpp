@@ -223,6 +223,8 @@ enum class ShapeLayoutClass : uint8_t {
   TextDocument = 5,
   Empty = 6,
   Irregular = 7,
+  Diamond = 8,
+  MultiObject = 9,
 };
 
 [[nodiscard]] constexpr std::string_view shape_layout_str(ShapeLayoutClass c) noexcept {
@@ -235,13 +237,16 @@ enum class ShapeLayoutClass : uint8_t {
     case ShapeLayoutClass::TextDocument: return "text_document";
     case ShapeLayoutClass::Empty: return "empty";
     case ShapeLayoutClass::Irregular: return "irregular";
+    case ShapeLayoutClass::Diamond: return "diamond";
+    case ShapeLayoutClass::MultiObject: return "multi_object";
   }
   return "empty";
 }
 
 [[nodiscard]] constexpr bool is_geometric_primitive(ShapeLayoutClass c) noexcept {
   return c == ShapeLayoutClass::Circle || c == ShapeLayoutClass::Square ||
-         c == ShapeLayoutClass::Rectangle || c == ShapeLayoutClass::Triangle;
+         c == ShapeLayoutClass::Rectangle || c == ShapeLayoutClass::Triangle ||
+         c == ShapeLayoutClass::Diamond;
 }
 
 struct GeometryResult {
@@ -254,7 +259,11 @@ struct GeometryResult {
   float convex_run_purity = 0.0f;
   bool center_filled = false;
   std::array<float, 4> corner_occupancy{0.0f, 0.0f, 0.0f, 0.0f};  // TL, TR, BL, BR
-  float width_taper_ratio = 0.0f;  // min(top_w, bot_w) / max(top_w, bot_w)
+  float width_taper_ratio = 0.0f;   // min(top_w, bot_w) / max(top_w, bot_w)
+  float height_taper_ratio = 0.0f;  // min(left_h, right_h) / max(left_h, right_h)
+  float ellipse_iou = 0.0f;
+  float diamond_iou = 0.0f;
+  float triangle_iou = 0.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -349,13 +358,15 @@ struct SpatialObjectFact {
   float norm_cx = 0.5f;
   float norm_cy = 0.5f;
   float area_share = 0.0f;
+  ShapeLayoutClass shape = ShapeLayoutClass::Irregular;
 };
 
 struct SpatialLayoutFacts {
-  std::vector<SpatialObjectFact> objects;  // Up to 6 largest significant foreground CCs
+  std::vector<SpatialObjectFact> objects;  // Up to 16 largest significant foreground CCs
   bool has_table_grid = false;
   uint32_t est_table_rows = 0;
   uint32_t est_table_cols = 0;
+  uint32_t distinct_object_count = 0;
 };
 
 enum class BgPolarity : uint8_t {
@@ -406,7 +417,7 @@ struct OcrQualityFacts {
 };
 
 // ---------------------------------------------------------------------------
-// Pass-3 Vision Determinist: Chart, Plot & Flow-Diagram Structure Detector
+// Pass-3 Vision Determinist: Chart, Plot, Pie/Donut & Flow-Diagram Structure Detector
 // ---------------------------------------------------------------------------
 enum class ChartKind : uint8_t {
   None = 0,
@@ -414,6 +425,7 @@ enum class ChartKind : uint8_t {
   LinePlot = 2,
   ScatterPlot = 3,
   DiagramFlow = 4,
+  PieChart = 5,
 };
 
 [[nodiscard]] constexpr std::string_view chart_kind_str(ChartKind k) noexcept {
@@ -423,6 +435,30 @@ enum class ChartKind : uint8_t {
     case ChartKind::LinePlot: return "line_plot";
     case ChartKind::ScatterPlot: return "scatter_plot";
     case ChartKind::DiagramFlow: return "diagram_flow";
+    case ChartKind::PieChart: return "pie_chart";
+  }
+  return "none";
+}
+
+enum class LineTrend : uint8_t {
+  None = 0,
+  Rising = 1,
+  Falling = 2,
+  Flat = 3,
+  Peaked = 4,
+  Valley = 5,
+  Mixed = 6,
+};
+
+[[nodiscard]] constexpr std::string_view line_trend_str(LineTrend t) noexcept {
+  switch (t) {
+    case LineTrend::None: return "none";
+    case LineTrend::Rising: return "rising";
+    case LineTrend::Falling: return "falling";
+    case LineTrend::Flat: return "flat";
+    case LineTrend::Peaked: return "peaked";
+    case LineTrend::Valley: return "valley";
+    case LineTrend::Mixed: return "mixed";
   }
   return "none";
 }
@@ -443,6 +479,16 @@ struct ChartStructureFacts {
   uint32_t estimated_series_count = 0;
   uint32_t recommended_vision_tokens = kBiweaveTierTriage;
   std::vector<NamedColor> series_colors;
+  // Wave-2 quantitative zero-OCR geometric chart measurements:
+  std::vector<uint8_t> bar_lengths_pct;  // Normalized 1..100% of max bar (L->R or T->B)
+  uint32_t max_bar_1based = 0;
+  uint32_t min_bar_1based = 0;
+  bool is_stacked_or_grouped = false;
+  LineTrend primary_trend = LineTrend::None;
+  std::array<uint8_t, 4> line_quartile_heights_pct{0u, 0u, 0u, 0u};
+  std::vector<std::pair<NamedColor, uint8_t>> pie_slices_pct;
+  PixelRect chart_content_bbox{};
+  PixelRect plot_axes_bbox{};
 };
 
 struct VisualItemFacts {
@@ -1228,6 +1274,409 @@ template <typename PixelSrc>
   return grid;
 }
 
+struct ComponentGeometryMetrics {
+  ShapeLayoutClass shape = ShapeLayoutClass::Irregular;
+  float aspect_ratio = 1.0f;
+  float fill_ratio = 0.0f;
+  float radial_cv = 0.0f;
+  float convex_run_purity = 0.0f;
+  bool center_filled = false;
+  std::array<float, 4> corner_occupancy{0.0f, 0.0f, 0.0f, 0.0f};
+  float width_taper_ratio = 1.0f;
+  float height_taper_ratio = 1.0f;
+  float ellipse_iou = 0.0f;
+  float diamond_iou = 0.0f;
+  float triangle_iou = 0.0f;
+};
+
+[[nodiscard]] inline ComponentGeometryMetrics analyze_component_geometry(
+    const FgGrid& grid, uint32_t cid, const ComponentStats& st) noexcept {
+  ComponentGeometryMetrics m{};
+  const uint32_t bw = std::max<uint32_t>(1u, st.x1 - st.x0);
+  const uint32_t bh = std::max<uint32_t>(1u, st.y1 - st.y0);
+  m.aspect_ratio =
+      (static_cast<float>(bw) * static_cast<float>(grid.stride_x)) /
+      (static_cast<float>(bh) * static_cast<float>(grid.stride_y));
+  m.fill_ratio = static_cast<float>(st.area) / static_cast<float>(bw * bh);
+  if (bw < 4u || bh < 4u || st.area < 6u) {
+    return m;
+  }
+
+  // Row/column envelopes, centroid, single-run convexity purity, and closed-loop wireframe check.
+  std::vector<uint32_t> row_min_x(bh, st.x1);
+  std::vector<uint32_t> row_max_x(bh, st.x0);
+  std::vector<uint32_t> row_cnt(bh, 0u);
+  std::vector<uint32_t> col_min_y(bw, st.y1);
+  std::vector<uint32_t> col_max_y(bw, st.y0);
+  std::vector<uint32_t> col_cnt(bw, 0u);
+
+  double sum_x = 0.0, sum_y = 0.0;
+  uint32_t count = 0u;
+  uint32_t h_single_runs = 0u, h_active_rows = 0u;
+  uint32_t interior_rows = 0u, two_plus_run_interior_rows = 0u;
+  const uint32_t iy_lo = st.y0 + std::max<uint32_t>(1u, bh / 5u);
+  const uint32_t iy_hi = (st.y1 > std::max<uint32_t>(1u, bh / 5u))
+                             ? (st.y1 - std::max<uint32_t>(1u, bh / 5u))
+                             : st.y1;
+
+  for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+    const size_t row_off = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+    const uint32_t ry = gy - st.y0;
+    uint32_t runs = 0u;
+    bool in_run = false;
+    for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+      if (grid.labels[row_off + gx] == cid) {
+        const uint32_t rx = gx - st.x0;
+        sum_x += static_cast<double>(gx);
+        sum_y += static_cast<double>(gy);
+        ++count;
+        ++row_cnt[ry];
+        ++col_cnt[rx];
+        if (gx < row_min_x[ry]) row_min_x[ry] = gx;
+        if (gx > row_max_x[ry]) row_max_x[ry] = gx;
+        if (gy < col_min_y[rx]) col_min_y[rx] = gy;
+        if (gy > col_max_y[rx]) col_max_y[rx] = gy;
+        if (!in_run) {
+          ++runs;
+          in_run = true;
+        }
+      } else {
+        in_run = false;
+      }
+    }
+    if (runs > 0u) {
+      ++h_active_rows;
+      if (runs == 1u) ++h_single_runs;
+      if (gy >= iy_lo && gy < iy_hi) {
+        ++interior_rows;
+        if (runs >= 2u && row_max_x[ry] > row_min_x[ry] + 2u) {
+          ++two_plus_run_interior_rows;
+        }
+      }
+    }
+  }
+
+  uint32_t v_single_runs = 0u, v_active_cols = 0u;
+  for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+    uint32_t runs = 0u;
+    bool in_run = false;
+    for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+      const size_t idx = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw) + gx;
+      if (grid.labels[idx] == cid) {
+        if (!in_run) {
+          ++runs;
+          in_run = true;
+        }
+      } else {
+        in_run = false;
+      }
+    }
+    if (runs > 0u) {
+      ++v_active_cols;
+      if (runs == 1u) ++v_single_runs;
+    }
+  }
+
+  const float h_purity = (h_active_rows > 0u)
+                             ? (static_cast<float>(h_single_runs) / static_cast<float>(h_active_rows))
+                             : 0.0f;
+  const float v_purity = (v_active_cols > 0u)
+                             ? (static_cast<float>(v_single_runs) / static_cast<float>(v_active_cols))
+                             : 0.0f;
+  m.convex_run_purity = std::min(h_purity, v_purity);
+
+  const float cx = static_cast<float>(sum_x / static_cast<double>(std::max<uint32_t>(1u, count)));
+  const float cy = static_cast<float>(sum_y / static_cast<double>(std::max<uint32_t>(1u, count)));
+  const uint32_t cx_i = static_cast<uint32_t>(
+      std::clamp(std::lround(cx), 0L, static_cast<long>(grid.gw - 1u)));
+  const uint32_t cy_i = static_cast<uint32_t>(
+      std::clamp(std::lround(cy), 0L, static_cast<long>(grid.gh - 1u)));
+  const uint32_t mid_gx = st.x0 + bw / 2u;
+  const uint32_t mid_gy = st.y0 + bh / 2u;
+  m.center_filled =
+      (grid.labels[static_cast<size_t>(cy_i) * static_cast<size_t>(grid.gw) + cx_i] == cid) ||
+      (grid.labels[static_cast<size_t>(mid_gy) * static_cast<size_t>(grid.gw) + mid_gx] == cid);
+
+  // Boundary radial distance CV (std(r) / mean(r)).
+  double r_sum = 0.0, r_sq_sum = 0.0;
+  uint32_t b_count = 0u;
+  const float sx_scale = static_cast<float>(grid.stride_x);
+  const float sy_scale = static_cast<float>(grid.stride_y);
+  for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+    const size_t row_off = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+    for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+      const size_t idx = row_off + gx;
+      if (grid.labels[idx] != cid) continue;
+      const bool is_boundary =
+          (gx == 0u || gx + 1u == grid.gw || gy == 0u || gy + 1u == grid.gh ||
+           grid.labels[idx - 1u] != cid ||
+           grid.labels[idx + 1u] != cid ||
+           grid.labels[idx - static_cast<size_t>(grid.gw)] != cid ||
+           grid.labels[idx + static_cast<size_t>(grid.gw)] != cid);
+      if (is_boundary) {
+        const float dx = (static_cast<float>(gx) - cx) * sx_scale;
+        const float dy = (static_cast<float>(gy) - cy) * sy_scale;
+        const double r = std::sqrt(static_cast<double>(dx) * static_cast<double>(dx) +
+                                   static_cast<double>(dy) * static_cast<double>(dy));
+        r_sum += r;
+        r_sq_sum += r * r;
+        ++b_count;
+      }
+    }
+  }
+  if (b_count > 4u) {
+    const double mean = r_sum / static_cast<double>(b_count);
+    const double var = std::max(0.0, r_sq_sum / static_cast<double>(b_count) - mean * mean);
+    m.radial_cv = (mean > 1e-6) ? static_cast<float>(std::sqrt(var) / mean) : 0.0f;
+  }
+
+  // Closed-loop thin wireframe detector (for hollow/outlined circles, squares, diamonds, triangles).
+  const bool closed_wireframe =
+      (!m.center_filled && m.fill_ratio <= 0.30f && bw >= 10u && bh >= 10u &&
+       h_active_rows >= (bh * 85u) / 100u && v_active_cols >= (bw * 85u) / 100u &&
+       interior_rows >= 4u && two_plus_run_interior_rows * 100u >= interior_rows * 65u);
+
+  auto shape_cell = [&](uint32_t gx, uint32_t gy) noexcept -> bool {
+    if (!closed_wireframe) {
+      return grid.labels[static_cast<size_t>(gy) * static_cast<size_t>(grid.gw) + gx] == cid;
+    }
+    const uint32_t ry = gy - st.y0;
+    const uint32_t rx = gx - st.x0;
+    return (row_cnt[ry] > 0u && gx >= row_min_x[ry] && gx <= row_max_x[ry] &&
+            col_cnt[rx] > 0u && gy >= col_min_y[rx] && gy <= col_max_y[rx]);
+  };
+
+  // 4-corner occupancy (16% x 16% boxes at TL, TR, BL, BR of component bbox).
+  const uint32_t cw = std::max<uint32_t>(2u, bw / 6u);
+  const uint32_t ch = std::max<uint32_t>(2u, bh / 6u);
+  const std::array<PixelRect, 4> corners = {{
+      {st.x0, st.y0, std::min(st.x1, st.x0 + cw), std::min(st.y1, st.y0 + ch)},
+      {st.x1 > cw ? st.x1 - cw : st.x0, st.y0, st.x1, std::min(st.y1, st.y0 + ch)},
+      {st.x0, st.y1 > ch ? st.y1 - ch : st.y0, std::min(st.x1, st.x0 + cw), st.y1},
+      {st.x1 > cw ? st.x1 - cw : st.x0, st.y1 > ch ? st.y1 - ch : st.y0, st.x1, st.y1},
+  }};
+  std::array<float, 4> env_corners{0.0f, 0.0f, 0.0f, 0.0f};
+  for (size_t ci = 0u; ci < 4u; ++ci) {
+    uint32_t hit_raw = 0u, hit_env = 0u, tot = 0u;
+    for (uint32_t gy = corners[ci].y0; gy < corners[ci].y1; ++gy) {
+      const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
+      for (uint32_t gx = corners[ci].x0; gx < corners[ci].x1; ++gx) {
+        if (grid.labels[ro + gx] == cid) ++hit_raw;
+        if (shape_cell(gx, gy)) ++hit_env;
+        ++tot;
+      }
+    }
+    const float inv_t = 1.0f / static_cast<float>(std::max<uint32_t>(1u, tot));
+    m.corner_occupancy[ci] = static_cast<float>(hit_raw) * inv_t;
+    env_corners[ci] = static_cast<float>(hit_env) * inv_t;
+  }
+
+  // 4-band edge & mid-band normalized spans (using shape_cell so both filled & closed wireframe align).
+  const uint32_t band_h = std::max<uint32_t>(1u, bh / 5u);
+  const uint32_t band_w = std::max<uint32_t>(1u, bw / 5u);
+  auto band_avg_w = [&](uint32_t y_s, uint32_t y_e) noexcept -> float {
+    uint32_t acc = 0u, rows = 0u;
+    for (uint32_t gy = y_s; gy < y_e; ++gy) {
+      for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+        if (shape_cell(gx, gy)) ++acc;
+      }
+      ++rows;
+    }
+    return static_cast<float>(acc) / static_cast<float>(std::max<uint32_t>(1u, rows));
+  };
+  auto band_avg_h = [&](uint32_t x_s, uint32_t x_e) noexcept -> float {
+    uint32_t acc = 0u, cols = 0u;
+    for (uint32_t gx = x_s; gx < x_e; ++gx) {
+      for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+        if (shape_cell(gx, gy)) ++acc;
+      }
+      ++cols;
+    }
+    return static_cast<float>(acc) / static_cast<float>(std::max<uint32_t>(1u, cols));
+  };
+
+  const float top_w = band_avg_w(st.y0, std::min(st.y1, st.y0 + band_h));
+  const float bot_w = band_avg_w(st.y1 > band_h ? st.y1 - band_h : st.y0, st.y1);
+  const uint32_t mid_y0 = st.y0 + (bh * 2u) / 5u;
+  const uint32_t mid_y1 = std::max(mid_y0 + 1u, std::min(st.y1, st.y0 + (bh * 3u) / 5u));
+  const float mid_w = band_avg_w(mid_y0, mid_y1);
+
+  const float left_h = band_avg_h(st.x0, std::min(st.x1, st.x0 + band_w));
+  const float right_h = band_avg_h(st.x1 > band_w ? st.x1 - band_w : st.x0, st.x1);
+  const uint32_t mid_x0 = st.x0 + (bw * 2u) / 5u;
+  const uint32_t mid_x1 = std::max(mid_x0 + 1u, std::min(st.x1, st.x0 + (bw * 3u) / 5u));
+  const float mid_h = band_avg_h(mid_x0, mid_x1);
+
+  const float max_tb = std::max(top_w, bot_w);
+  const float max_lr = std::max(left_h, right_h);
+  m.width_taper_ratio = (max_tb > 1e-3f) ? (std::min(top_w, bot_w) / max_tb) : 1.0f;
+  m.height_taper_ratio = (max_lr > 1e-3f) ? (std::min(left_h, right_h) / max_lr) : 1.0f;
+
+  const float top_r = top_w / static_cast<float>(bw);
+  const float bot_r = bot_w / static_cast<float>(bw);
+  const float mid_w_r = mid_w / static_cast<float>(bw);
+  const float left_r = left_h / static_cast<float>(bh);
+  const float right_r = right_h / static_cast<float>(bh);
+  const float mid_h_r = mid_h / static_cast<float>(bh);
+
+  // Empirical extreme vertex positions in normalized bbox coordinates [-1, +1].
+  const float bcx = 0.5f * static_cast<float>(st.x0 + st.x1);
+  const float bcy = 0.5f * static_cast<float>(st.y0 + st.y1);
+  const float rx_half = 0.5f * static_cast<float>(bw);
+  const float ry_half = 0.5f * static_cast<float>(bh);
+
+  const uint32_t tip_h = std::max<uint32_t>(1u, bh / 12u);
+  const uint32_t tip_w = std::max<uint32_t>(1u, bw / 12u);
+  auto mean_tip_u = [&](uint32_t y_s, uint32_t y_e) noexcept -> float {
+    double acc = 0.0;
+    uint32_t n = 0u;
+    for (uint32_t gy = y_s; gy < y_e; ++gy) {
+      for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+        if (shape_cell(gx, gy)) {
+          acc += static_cast<double>((static_cast<float>(gx) + 0.5f - bcx) / rx_half);
+          ++n;
+        }
+      }
+    }
+    return (n > 0u) ? std::clamp(static_cast<float>(acc / static_cast<double>(n)), -1.0f, 1.0f) : 0.0f;
+  };
+  auto mean_tip_v = [&](uint32_t x_s, uint32_t x_e) noexcept -> float {
+    double acc = 0.0;
+    uint32_t n = 0u;
+    for (uint32_t gx = x_s; gx < x_e; ++gx) {
+      for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+        if (shape_cell(gx, gy)) {
+          acc += static_cast<double>((static_cast<float>(gy) + 0.5f - bcy) / ry_half);
+          ++n;
+        }
+      }
+    }
+    return (n > 0u) ? std::clamp(static_cast<float>(acc / static_cast<double>(n)), -1.0f, 1.0f) : 0.0f;
+  };
+
+  const float u_top = mean_tip_u(st.y0, std::min(st.y1, st.y0 + tip_h));
+  const float u_bot = mean_tip_u(st.y1 > tip_h ? st.y1 - tip_h : st.y0, st.y1);
+  const float v_left = mean_tip_v(st.x0, std::min(st.x1, st.x0 + tip_w));
+  const float v_right = mean_tip_v(st.x1 > tip_w ? st.x1 - tip_w : st.x0, st.x1);
+  const bool valid_quad =
+      (std::fabs(u_top) <= 0.55f && std::fabs(u_bot) <= 0.55f &&
+       std::fabs(v_left) <= 0.55f && std::fabs(v_right) <= 0.55f);
+
+  // Exact analytical IoUs against L_inf box, L_2 ellipse, L_1/tilted-quad diamond, and 4-way general triangles.
+  uint32_t env_area = 0u;
+  uint32_t ell_inter = 0u, ell_mod = 0u;
+  uint32_t dia_l1_inter = 0u, dia_l1_mod = 0u;
+  uint32_t dia_q_inter = 0u, dia_q_mod = 0u;
+  std::array<uint32_t, 4> tri_inter{0u, 0u, 0u, 0u};
+  std::array<uint32_t, 4> tri_mod{0u, 0u, 0u, 0u};
+
+  for (uint32_t gy = st.y0; gy < st.y1; ++gy) {
+    const float v = (static_cast<float>(gy) + 0.5f - bcy) / ry_half;
+    const float ty_up = std::clamp(0.5f * (v + 1.0f), 0.0f, 1.0f);
+    const float ty_dn = std::clamp(0.5f * (1.0f - v), 0.0f, 1.0f);
+    for (uint32_t gx = st.x0; gx < st.x1; ++gx) {
+      const bool fg = shape_cell(gx, gy);
+      if (fg) ++env_area;
+      const float u = (static_cast<float>(gx) + 0.5f - bcx) / rx_half;
+
+      if (u * u + v * v <= 1.02f) {
+        ++ell_mod;
+        if (fg) ++ell_inter;
+      }
+      if (std::fabs(u) + std::fabs(v) <= 1.03f) {
+        ++dia_l1_mod;
+        if (fg) ++dia_l1_inter;
+      }
+      if (valid_quad) {
+        // Clockwise 4-vertex polygon V_T(u_top,-1) -> V_R(1,v_right) -> V_B(u_bot,1) -> V_L(-1,v_left).
+        const float e0 = (1.0f - u_top) * (v + 1.0f) - (v_right + 1.0f) * (u - u_top);
+        const float e1 = (u_bot - 1.0f) * (v - v_right) - (1.0f - v_right) * (u - 1.0f);
+        const float e2 = (-1.0f - u_bot) * (v - 1.0f) - (v_left - 1.0f) * (u - u_bot);
+        const float e3 = (u_top + 1.0f) * (v - v_left) - (-1.0f - v_left) * (u + 1.0f);
+        if (e0 >= -0.03f && e1 >= -0.03f && e2 >= -0.03f && e3 >= -0.03f) {
+          ++dia_q_mod;
+          if (fg) ++dia_q_inter;
+        }
+      }
+
+      const float tx_lf = std::clamp(0.5f * (u + 1.0f), 0.0f, 1.0f);
+      const float tx_rt = std::clamp(0.5f * (1.0f - u), 0.0f, 1.0f);
+      const bool in_t0 = (u >= u_top * (1.0f - ty_up) - ty_up - 0.03f &&
+                          u <= u_top * (1.0f - ty_up) + ty_up + 0.03f);
+      const bool in_t1 = (u >= u_bot * (1.0f - ty_dn) - ty_dn - 0.03f &&
+                          u <= u_bot * (1.0f - ty_dn) + ty_dn + 0.03f);
+      const bool in_t2 = (v >= v_left * (1.0f - tx_lf) - tx_lf - 0.03f &&
+                          v <= v_left * (1.0f - tx_lf) + tx_lf + 0.03f);
+      const bool in_t3 = (v >= v_right * (1.0f - tx_rt) - tx_rt - 0.03f &&
+                          v <= v_right * (1.0f - tx_rt) + tx_rt + 0.03f);
+      const std::array<bool, 4> in_t{in_t0, in_t1, in_t2, in_t3};
+      for (size_t k = 0u; k < 4u; ++k) {
+        if (in_t[k]) {
+          ++tri_mod[k];
+          if (fg) ++tri_inter[k];
+        }
+      }
+    }
+  }
+
+  auto calc_iou = [&](uint32_t inter, uint32_t mod_a) noexcept -> float {
+    const uint32_t uni = env_area + mod_a - inter;
+    return (uni > 0u) ? (static_cast<float>(inter) / static_cast<float>(uni)) : 0.0f;
+  };
+
+  const float box_iou = static_cast<float>(env_area) / static_cast<float>(bw * bh);
+  m.ellipse_iou = calc_iou(ell_inter, ell_mod);
+  const float dia_l1 = calc_iou(dia_l1_inter, dia_l1_mod);
+  const float dia_q = valid_quad ? calc_iou(dia_q_inter, dia_q_mod) : 0.0f;
+  m.diamond_iou = std::max(dia_l1, dia_q);
+  for (size_t k = 0u; k < 4u; ++k) {
+    m.triangle_iou = std::max(m.triangle_iou, calc_iou(tri_inter[k], tri_mod[k]));
+  }
+
+  const bool solid_convex = (m.center_filled && m.convex_run_purity >= 0.88f);
+  if (!solid_convex && !closed_wireframe) {
+    return m;
+  }
+
+  size_t corners_filled = 0u;
+  size_t corners_empty = 0u;
+  for (float c : env_corners) {
+    if (c >= 0.62f) ++corners_filled;
+    if (c <= 0.18f) ++corners_empty;
+  }
+
+  const float min_iou_thr = closed_wireframe ? 0.89f : 0.81f;
+  if ((box_iou >= (closed_wireframe ? 0.91f : 0.88f) && corners_filled == 4u) ||
+      (solid_convex && box_iou >= 0.86f && corners_filled >= 3u && box_iou > m.ellipse_iou + 0.06f)) {
+    m.shape = (m.aspect_ratio >= 0.84f && m.aspect_ratio <= 1.19f)
+                  ? ShapeLayoutClass::Square
+                  : ShapeLayoutClass::Rectangle;
+  } else if (m.ellipse_iou >= (closed_wireframe ? 0.90f : 0.86f) &&
+             (closed_wireframe || m.radial_cv <= 0.085f) &&
+             m.aspect_ratio >= 0.82f && m.aspect_ratio <= 1.22f &&
+             m.ellipse_iou > m.diamond_iou + 0.05f &&
+             m.ellipse_iou > box_iou + 0.04f) {
+    m.shape = ShapeLayoutClass::Circle;
+  } else if (corners_filled == 0u && corners_empty >= 3u &&
+             top_r <= 0.52f && bot_r <= 0.52f && left_r <= 0.52f && right_r <= 0.52f &&
+             mid_w_r >= 0.72f && mid_h_r >= 0.72f &&
+             m.diamond_iou >= min_iou_thr &&
+             m.diamond_iou > m.ellipse_iou + 0.05f &&
+             m.diamond_iou > m.triangle_iou + 0.05f &&
+             m.aspect_ratio >= 0.40f && m.aspect_ratio <= 2.50f) {
+    m.shape = ShapeLayoutClass::Diamond;
+  } else if ((m.triangle_iou >= min_iou_thr &&
+              m.triangle_iou > m.diamond_iou + 0.04f &&
+              m.triangle_iou > m.ellipse_iou + 0.04f &&
+              box_iou >= 0.34f && box_iou <= 0.65f) ||
+             (solid_convex && m.fill_ratio >= 0.40f && m.fill_ratio <= 0.61f &&
+              m.diamond_iou < 0.76f &&
+              (std::min(m.width_taper_ratio, m.height_taper_ratio) <= 0.46f || m.radial_cv >= 0.16f))) {
+    m.shape = ShapeLayoutClass::Triangle;
+  }
+  return m;
+}
+
 [[nodiscard]] inline GeometryResult analyze_geometry_from_grid(
     uint32_t src_w, uint32_t src_h, const FgGrid& grid) {
   GeometryResult out{};
@@ -1268,183 +1717,60 @@ template <typename PixelSrc>
 
   const uint32_t primary_cid = significant[primary_idx].first;
   const ComponentStats primary = significant[primary_idx].second;
-  const uint32_t bw = std::max<uint32_t>(1u, primary.x1 - primary.x0);
-  const uint32_t bh = std::max<uint32_t>(1u, primary.y1 - primary.y0);
-  out.primary_aspect_ratio =
-      (static_cast<float>(bw) * static_cast<float>(grid.stride_x)) /
-      (static_cast<float>(bh) * static_cast<float>(grid.stride_y));
-  out.primary_fill_ratio =
-      static_cast<float>(primary.area) / static_cast<float>(bw * bh);
+  const ComponentGeometryMetrics pm = analyze_component_geometry(grid, primary_cid, primary);
 
-  // Centroid + horizontal/vertical single-run convexity purity.
-  double sum_x = 0.0, sum_y = 0.0;
-  uint32_t count = 0u;
-  uint32_t h_single_runs = 0u, h_active_rows = 0u;
-  for (uint32_t gy = primary.y0; gy < primary.y1; ++gy) {
-    const size_t row_off = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
-    uint32_t runs = 0u;
-    bool in_run = false;
-    for (uint32_t gx = primary.x0; gx < primary.x1; ++gx) {
-      if (grid.labels[row_off + gx] == primary_cid) {
-        sum_x += static_cast<double>(gx);
-        sum_y += static_cast<double>(gy);
-        ++count;
-        if (!in_run) {
-          ++runs;
-          in_run = true;
-        }
-      } else {
-        in_run = false;
-      }
-    }
-    if (runs > 0u) {
-      ++h_active_rows;
-      if (runs == 1u) ++h_single_runs;
-    }
-  }
+  out.primary_aspect_ratio = pm.aspect_ratio;
+  out.primary_fill_ratio = pm.fill_ratio;
+  out.radial_cv = pm.radial_cv;
+  out.convex_run_purity = pm.convex_run_purity;
+  out.center_filled = pm.center_filled;
+  out.corner_occupancy = pm.corner_occupancy;
+  out.width_taper_ratio = pm.width_taper_ratio;
+  out.height_taper_ratio = pm.height_taper_ratio;
+  out.ellipse_iou = pm.ellipse_iou;
+  out.diamond_iou = pm.diamond_iou;
+  out.triangle_iou = pm.triangle_iou;
 
-  uint32_t v_single_runs = 0u, v_active_cols = 0u;
-  for (uint32_t gx = primary.x0; gx < primary.x1; ++gx) {
-    uint32_t runs = 0u;
-    bool in_run = false;
-    for (uint32_t gy = primary.y0; gy < primary.y1; ++gy) {
-      const size_t idx = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw) + gx;
-      if (grid.labels[idx] == primary_cid) {
-        if (!in_run) {
-          ++runs;
-          in_run = true;
-        }
-      } else {
-        in_run = false;
-      }
-    }
-    if (runs > 0u) {
-      ++v_active_cols;
-      if (runs == 1u) ++v_single_runs;
-    }
-  }
-
-  const float h_purity = (h_active_rows > 0u)
-                             ? (static_cast<float>(h_single_runs) / static_cast<float>(h_active_rows))
-                             : 0.0f;
-  const float v_purity = (v_active_cols > 0u)
-                             ? (static_cast<float>(v_single_runs) / static_cast<float>(v_active_cols))
-                             : 0.0f;
-  out.convex_run_purity = std::min(h_purity, v_purity);
-
-  const float cx = static_cast<float>(sum_x / static_cast<double>(std::max<uint32_t>(1u, count)));
-  const float cy = static_cast<float>(sum_y / static_cast<double>(std::max<uint32_t>(1u, count)));
-  const uint32_t cx_i = static_cast<uint32_t>(std::clamp(std::lround(cx), 0L, static_cast<long>(grid.gw - 1u)));
-  const uint32_t cy_i = static_cast<uint32_t>(std::clamp(std::lround(cy), 0L, static_cast<long>(grid.gh - 1u)));
-  out.center_filled =
-      (grid.labels[static_cast<size_t>(cy_i) * static_cast<size_t>(grid.gw) + cx_i] == primary_cid);
-
-  // Boundary radial distance CV (std(r) / mean(r)).
-  double r_sum = 0.0, r_sq_sum = 0.0;
-  uint32_t b_count = 0u;
-  const float sx_scale = static_cast<float>(grid.stride_x);
-  const float sy_scale = static_cast<float>(grid.stride_y);
-  for (uint32_t gy = primary.y0; gy < primary.y1; ++gy) {
-    const size_t row_off = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
-    for (uint32_t gx = primary.x0; gx < primary.x1; ++gx) {
-      const size_t idx = row_off + gx;
-      if (grid.labels[idx] != primary_cid) continue;
-      const bool is_boundary =
-          (gx == 0u || gx + 1u == grid.gw || gy == 0u || gy + 1u == grid.gh ||
-           grid.labels[idx - 1u] != primary_cid ||
-           grid.labels[idx + 1u] != primary_cid ||
-           grid.labels[idx - static_cast<size_t>(grid.gw)] != primary_cid ||
-           grid.labels[idx + static_cast<size_t>(grid.gw)] != primary_cid);
-      if (is_boundary) {
-        const float dx = (static_cast<float>(gx) - cx) * sx_scale;
-        const float dy = (static_cast<float>(gy) - cy) * sy_scale;
-        const double r = std::sqrt(static_cast<double>(dx) * static_cast<double>(dx) +
-                                   static_cast<double>(dy) * static_cast<double>(dy));
-        r_sum += r;
-        r_sq_sum += r * r;
-        ++b_count;
-      }
-    }
-  }
-  if (b_count > 4u) {
-    const double mean = r_sum / static_cast<double>(b_count);
-    const double var = std::max(0.0, r_sq_sum / static_cast<double>(b_count) - mean * mean);
-    out.radial_cv = (mean > 1e-6) ? static_cast<float>(std::sqrt(var) / mean) : 0.0f;
-  }
-
-  // 4-corner occupancy (16% x 16% boxes at TL, TR, BL, BR of primary bbox).
-  const uint32_t cw = std::max<uint32_t>(2u, bw / 6u);
-  const uint32_t ch = std::max<uint32_t>(2u, bh / 6u);
-  const std::array<PixelRect, 4> corners = {{
-      {primary.x0, primary.y0, std::min(primary.x1, primary.x0 + cw), std::min(primary.y1, primary.y0 + ch)},
-      {primary.x1 > cw ? primary.x1 - cw : primary.x0, primary.y0, primary.x1, std::min(primary.y1, primary.y0 + ch)},
-      {primary.x0, primary.y1 > ch ? primary.y1 - ch : primary.y0, std::min(primary.x1, primary.x0 + cw), primary.y1},
-      {primary.x1 > cw ? primary.x1 - cw : primary.x0, primary.y1 > ch ? primary.y1 - ch : primary.y0, primary.x1, primary.y1},
-  }};
-  for (size_t ci = 0u; ci < 4u; ++ci) {
-    uint32_t hit = 0u, tot = 0u;
-    for (uint32_t gy = corners[ci].y0; gy < corners[ci].y1; ++gy) {
-      const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
-      for (uint32_t gx = corners[ci].x0; gx < corners[ci].x1; ++gx) {
-        if (grid.labels[ro + gx] == primary_cid) ++hit;
-        ++tot;
-      }
-    }
-    out.corner_occupancy[ci] = static_cast<float>(hit) / static_cast<float>(std::max<uint32_t>(1u, tot));
-  }
-
-  // Top-band vs bottom-band width taper.
-  const uint32_t band_h = std::max<uint32_t>(1u, bh / 5u);
-  auto band_avg_width = [&](uint32_t y_start, uint32_t y_end) -> float {
-    uint32_t acc = 0u, rows = 0u;
-    for (uint32_t gy = y_start; gy < y_end; ++gy) {
-      const size_t ro = static_cast<size_t>(gy) * static_cast<size_t>(grid.gw);
-      for (uint32_t gx = primary.x0; gx < primary.x1; ++gx) {
-        if (grid.labels[ro + gx] == primary_cid) ++acc;
-      }
-      ++rows;
-    }
-    return static_cast<float>(acc) / static_cast<float>(std::max<uint32_t>(1u, rows));
-  };
-  const float top_w = band_avg_width(primary.y0, std::min(primary.y1, primary.y0 + band_h));
-  const float bot_w = band_avg_width(primary.y1 > band_h ? primary.y1 - band_h : primary.y0, primary.y1);
-  const float max_bw = std::max(top_w, bot_w);
-  out.width_taper_ratio = (max_bw > 1e-3f) ? (std::min(top_w, bot_w) / max_bw) : 1.0f;
-
-  // Deterministic physics-based layout classification.
   const uint32_t obj_count = static_cast<uint32_t>(significant.size());
   out.object_count = obj_count;
   const float primary_dominance =
       static_cast<float>(primary.area) / static_cast<float>(std::max<uint32_t>(1u, total_fg_area));
 
-  if (obj_count >= 5u && primary_dominance < 0.55f) {
-    out.layout_class = ShapeLayoutClass::TextDocument;
-  } else if (obj_count <= 2u && primary_dominance >= 0.85f &&
-             out.center_filled && out.convex_run_purity >= 0.94f) {
-    size_t corners_filled = 0u;
-    for (float c : out.corner_occupancy) {
-      if (c >= 0.65f) ++corners_filled;
+  // Distinguish single primitives, multi-shape counting scenes (2..20 geometric objects),
+  // single glyphs, and multi-line text documents.
+  if (obj_count <= 2u && primary_dominance >= 0.85f && is_geometric_primitive(pm.shape)) {
+    out.layout_class = pm.shape;
+  } else {
+    uint32_t substantial_objs = 0u;
+    uint32_t primitive_or_solid_objs = 0u;
+    const uint32_t sub_min_area = std::max<uint32_t>(8u, total_fg_area / 60u);
+    if (obj_count >= 2u && obj_count <= 20u) {
+      for (const auto& [cid, cst] : significant) {
+        if (cst.area < sub_min_area) continue;
+        ++substantial_objs;
+        const auto cm = analyze_component_geometry(grid, cid, cst);
+        if (is_geometric_primitive(cm.shape) ||
+            (cm.center_filled && cm.convex_run_purity >= 0.88f && cst.area >= 20u)) {
+          ++primitive_or_solid_objs;
+        }
+      }
     }
-    if (out.primary_fill_ratio >= 0.90f && corners_filled == 4u) {
-      out.layout_class = (out.primary_aspect_ratio >= 0.85f && out.primary_aspect_ratio <= 1.18f)
-                             ? ShapeLayoutClass::Square
-                             : ShapeLayoutClass::Rectangle;
-    } else if (out.primary_fill_ratio >= 0.71f && out.primary_fill_ratio <= 0.86f &&
-               out.radial_cv <= 0.065f &&
-               out.primary_aspect_ratio >= 0.85f && out.primary_aspect_ratio <= 1.18f) {
-      out.layout_class = ShapeLayoutClass::Circle;
-    } else if (out.primary_fill_ratio >= 0.42f && out.primary_fill_ratio <= 0.60f &&
-               (out.width_taper_ratio <= 0.45f || out.radial_cv >= 0.16f)) {
-      out.layout_class = ShapeLayoutClass::Triangle;
+
+    if (substantial_objs >= 2u && substantial_objs <= 18u &&
+        primitive_or_solid_objs * 2u >= substantial_objs) {
+      out.layout_class = ShapeLayoutClass::MultiObject;
+    } else if (obj_count >= 5u && primary_dominance < 0.55f) {
+      out.layout_class = ShapeLayoutClass::TextDocument;
+    } else if (obj_count <= 2u && primary_dominance >= 0.85f &&
+               out.center_filled && out.convex_run_purity >= 0.94f) {
+      out.layout_class = ShapeLayoutClass::Irregular;
+    } else if (obj_count <= 3u && primary_dominance >= 0.70f) {
+      out.layout_class = ShapeLayoutClass::SingleGlyph;
+    } else if (obj_count >= 4u) {
+      out.layout_class = ShapeLayoutClass::TextDocument;
     } else {
       out.layout_class = ShapeLayoutClass::Irregular;
     }
-  } else if (obj_count <= 3u && primary_dominance >= 0.70f) {
-    out.layout_class = ShapeLayoutClass::SingleGlyph;
-  } else if (obj_count >= 4u) {
-    out.layout_class = ShapeLayoutClass::TextDocument;
-  } else {
-    out.layout_class = ShapeLayoutClass::Irregular;
   }
 
   return out;
@@ -1710,7 +2036,7 @@ template <typename PixelSrc>
   SpatialLayoutFacts out{};
   if (src.width == 0u || src.height == 0u || grid.gw == 0u || grid.gh == 0u) return out;
 
-  // 1. Multi-object 3x3 spatial zone map for up to 6 largest significant foreground CCs.
+  // 1. Multi-object 3x3 spatial zone & per-object shape+color map for up to 16 significant CCs.
   constexpr uint32_t kMinObjArea = 4u;
   uint32_t total_fg_area = 0u;
   std::vector<std::pair<uint32_t, ComponentStats>> sig;
@@ -1728,8 +2054,14 @@ template <typename PixelSrc>
       if (a.second.y0 != b.second.y0) return a.second.y0 < b.second.y0;
       return a.second.x0 < b.second.x0;
     });
-    const uint32_t min_keep_area = std::max<uint32_t>(8u, total_fg_area / 50u);
-    const size_t max_objs = std::min<size_t>(6u, sig.size());
+    const uint32_t min_keep_area = std::max<uint32_t>(6u, total_fg_area / 80u);
+    uint32_t distinct_cnt = 0u;
+    for (size_t k = 0u; k < sig.size(); ++k) {
+      if (k > 0u && sig[k].second.area < min_keep_area) break;
+      ++distinct_cnt;
+    }
+    out.distinct_object_count = distinct_cnt;
+    const size_t max_objs = std::min<size_t>(16u, static_cast<size_t>(distinct_cnt));
     out.objects.reserve(max_objs);
 
     const float inv_w = 1.0f / static_cast<float>(std::max<uint32_t>(1u, src.width));
@@ -1737,7 +2069,6 @@ template <typename PixelSrc>
     for (size_t k = 0u; k < max_objs; ++k) {
       const uint32_t cid = sig[k].first;
       const ComponentStats& st = sig[k].second;
-      if (k > 0u && st.area < min_keep_area) break;
 
       double sum_x = 0.0, sum_y = 0.0;
       uint32_t cnt = 0u;
@@ -1801,6 +2132,7 @@ template <typename PixelSrc>
       obj.norm_cx = norm_cx;
       obj.norm_cy = norm_cy;
       obj.area_share = static_cast<float>(st.area) / static_cast<float>(std::max<uint32_t>(1u, total_fg_area));
+      obj.shape = analyze_component_geometry(grid, cid, st).shape;
       out.objects.push_back(obj);
     }
   }
@@ -2435,11 +2767,37 @@ template <typename PixelSrc>
   if (src.width < 32u || src.height < 32u || grid.gw < 24u || grid.gh < 24u) {
     return out;
   }
-  if (is_geometric_primitive(geom.layout_class) ||
-      geom.layout_class == ShapeLayoutClass::Empty ||
-      spatial.has_table_grid ||
-      color.fg_pixel_ratio > 0.45f) {
+  if (geom.layout_class == ShapeLayoutClass::Empty || color.fg_pixel_ratio > 0.78f) {
     return out;
+  }
+
+  // Border-uniformity check prevents continuous-tone edge-to-edge natural photos from triggering chart rules.
+  {
+    const int bgr = static_cast<int>(color.background_rgb[0]);
+    const int bgg = static_cast<int>(color.background_rgb[1]);
+    const int bgb = static_cast<int>(color.background_rgb[2]);
+    uint32_t b_match = 0u, b_tot = 0u;
+    auto chk_b = [&](uint32_t x, uint32_t y) noexcept {
+      const auto px = src.pixel_u8(x, y);
+      const int l1 = std::abs(static_cast<int>(px[0]) - bgr) +
+                     std::abs(static_cast<int>(px[1]) - bgg) +
+                     std::abs(static_cast<int>(px[2]) - bgb);
+      if (l1 <= 46) ++b_match;
+      ++b_tot;
+    };
+    const uint32_t bsx = std::max<uint32_t>(1u, src.width / 96u);
+    const uint32_t bsy = std::max<uint32_t>(1u, src.height / 96u);
+    for (uint32_t x = 0u; x < src.width; x += bsx) {
+      chk_b(x, 0u);
+      chk_b(x, src.height - 1u);
+    }
+    for (uint32_t y = 0u; y < src.height; y += bsy) {
+      chk_b(0u, y);
+      chk_b(src.width - 1u, y);
+    }
+    if (b_tot > 0u && static_cast<float>(b_match) / static_cast<float>(b_tot) < 0.52f) {
+      return out;
+    }
   }
 
   const uint32_t gw = grid.gw;
@@ -2447,6 +2805,219 @@ template <typename PixelSrc>
   auto mask_at = [&](uint32_t gx, uint32_t gy) noexcept -> uint8_t {
     return grid.mask[static_cast<size_t>(gy) * static_cast<size_t>(gw) + static_cast<size_t>(gx)];
   };
+
+  // Pure-polar 72-ray Pie / Donut chart detector (runs before single-primitive Circle early-out so
+  // multi-slice pie charts whose touching slices merge into 1 circular CC classify as PieChart!).
+  if (color.secondary_fg.has_value() && !spatial.has_table_grid) {
+    struct DiskCand {
+      float cx_px = 0.0f;
+      float cy_px = 0.0f;
+      float r_px = 0.0f;
+      bool valid = false;
+    };
+    std::array<DiskCand, 2> cands{};
+    // Candidate A: primary foreground bbox when near-circular (touching-slice pie or donut ring).
+    if (geom.foreground_bbox.has_value() && !grid.components.empty()) {
+      size_t p_idx = 0u;
+      for (size_t i = 1u; i < grid.components.size(); ++i) {
+        if (grid.components[i].area > grid.components[p_idx].area) p_idx = i;
+      }
+      const auto& pc = grid.components[p_idx];
+      const float pw = static_cast<float>((pc.x1 - pc.x0) * grid.stride_x);
+      const float ph = static_cast<float>((pc.y1 - pc.y0) * grid.stride_y);
+      const float ar = (ph > 1.0f) ? (pw / ph) : 0.0f;
+      const float diam = 0.5f * (pw + ph);
+      if (ar >= 0.76f && ar <= 1.32f && diam >= 0.24f * static_cast<float>(std::min(src.width, src.height))) {
+        cands[0] = DiskCand{
+            static_cast<float>(pc.x0 + pc.x1) * 0.5f * static_cast<float>(grid.stride_x),
+            static_cast<float>(pc.y0 + pc.y1) * 0.5f * static_cast<float>(grid.stride_y),
+            0.25f * (pw + ph),
+            true};
+      }
+    }
+    // Candidate B: chromatic cluster bbox (handles exploded/white-divider multi-wedge pie charts).
+    {
+      uint32_t cx0 = gw, cy0 = gh, cx1 = 0u, cy1 = 0u, c_hits = 0u;
+      for (uint32_t gy = 0u; gy < gh; ++gy) {
+        const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+        for (uint32_t gx = 0u; gx < gw; ++gx) {
+          if (mask_at(gx, gy) == 0u) continue;
+          const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+          const auto px = src.pixel_u8(sx, sy);
+          if (rgb_linf_dist(px, color.background_rgb) < 36u) continue;
+          const NamedColor nc = classify_rgb_fast(px);
+          if (nc != NamedColor::Black && nc != NamedColor::Gray &&
+              nc != NamedColor::White && nc != color.background_name) {
+            cx0 = std::min(cx0, gx);
+            cy0 = std::min(cy0, gy);
+            cx1 = std::max(cx1, gx + 1u);
+            cy1 = std::max(cy1, gy + 1u);
+            ++c_hits;
+          }
+        }
+      }
+      if (c_hits >= 24u && cx1 > cx0 + 6u && cy1 > cy0 + 6u) {
+        const float pw = static_cast<float>((cx1 - cx0) * grid.stride_x);
+        const float ph = static_cast<float>((cy1 - cy0) * grid.stride_y);
+        const float ar = (ph > 1.0f) ? (pw / ph) : 0.0f;
+        const float diam = 0.5f * (pw + ph);
+        if (ar >= 0.74f && ar <= 1.35f && diam >= 0.24f * static_cast<float>(std::min(src.width, src.height))) {
+          cands[1] = DiskCand{
+              static_cast<float>(cx0 + cx1) * 0.5f * static_cast<float>(grid.stride_x),
+              static_cast<float>(cy0 + cy1) * 0.5f * static_cast<float>(grid.stride_y),
+              0.25f * (pw + ph),
+              true};
+        }
+      }
+    }
+
+    for (const auto& dc : cands) {
+      if (!dc.valid || dc.r_px < 16.0f) continue;
+      constexpr uint32_t kRays = 72u;
+      constexpr float kTwoPi = 6.28318530717958647692f;
+      std::array<int, kRays> ray_col{};
+      ray_col.fill(-1);
+      uint32_t fg_rays = 0u;
+      uint32_t rim_in_fg = 0u;
+      uint32_t out_fg = 0u, out_tot = 0u;
+
+      for (uint32_t ri = 0u; ri < kRays; ++ri) {
+        const float ang = (kTwoPi * static_cast<float>(ri)) / static_cast<float>(kRays);
+        const float ca = std::cos(ang);
+        const float sa = std::sin(ang);
+        std::array<uint32_t, 12> r_hist{};
+        uint32_t r_hits = 0u;
+        for (float rf : {0.44f, 0.54f, 0.64f, 0.74f, 0.86f}) {
+          const int px_i = static_cast<int>(std::lround(dc.cx_px + ca * dc.r_px * rf));
+          const int py_i = static_cast<int>(std::lround(dc.cy_px + sa * dc.r_px * rf));
+          if (px_i < 0 || py_i < 0 ||
+              px_i >= static_cast<int>(src.width) || py_i >= static_cast<int>(src.height)) {
+            continue;
+          }
+          const auto p = src.pixel_u8(static_cast<uint32_t>(px_i), static_cast<uint32_t>(py_i));
+          if (rgb_linf_dist(p, color.background_rgb) > 32u) {
+            ++r_hist[static_cast<size_t>(classify_rgb_fast(p))];
+            ++r_hits;
+          }
+        }
+        // True pie/donut wedge has radial continuity & single-color constancy along the ray!
+        if (r_hits >= 4u) {
+          size_t best_c = 0u;
+          for (size_t ci = 1u; ci < 12u; ++ci) {
+            if (r_hist[ci] > r_hist[best_c]) best_c = ci;
+          }
+          if (r_hist[best_c] >= 4u) {
+            ++fg_rays;
+            ray_col[ri] = static_cast<int>(best_c);
+          }
+        }
+
+        const int ix_i = static_cast<int>(std::lround(dc.cx_px + ca * dc.r_px * 0.90f));
+        const int iy_i = static_cast<int>(std::lround(dc.cy_px + sa * dc.r_px * 0.90f));
+        if (ix_i >= 0 && iy_i >= 0 &&
+            ix_i < static_cast<int>(src.width) && iy_i < static_cast<int>(src.height)) {
+          const auto ip = src.pixel_u8(static_cast<uint32_t>(ix_i), static_cast<uint32_t>(iy_i));
+          if (rgb_linf_dist(ip, color.background_rgb) > 32u) ++rim_in_fg;
+        }
+
+        const int ox_i = static_cast<int>(std::lround(dc.cx_px + ca * dc.r_px * 1.08f));
+        const int oy_i = static_cast<int>(std::lround(dc.cy_px + sa * dc.r_px * 1.08f));
+        if (ox_i >= 0 && oy_i >= 0 &&
+            ox_i < static_cast<int>(src.width) && oy_i < static_cast<int>(src.height)) {
+          ++out_tot;
+          const auto op = src.pixel_u8(static_cast<uint32_t>(ox_i), static_cast<uint32_t>(oy_i));
+          if (rgb_linf_dist(op, color.background_rgb) > 32u) ++out_fg;
+        }
+      }
+
+      if (fg_rays < (kRays * 86u) / 100u || rim_in_fg < (kRays * 85u) / 100u ||
+          out_tot < 36u || out_fg * 100u > out_tot * 18u) {
+        continue;
+      }
+
+      // 3-ray circular majority filter heals 1-3px slice separator lines.
+      std::array<int, kRays> smooth_col = ray_col;
+      for (uint32_t ri = 0u; ri < kRays; ++ri) {
+        const int cm = ray_col[(ri + kRays - 1u) % kRays];
+        const int cc = ray_col[ri];
+        const int cp = ray_col[(ri + 1u) % kRays];
+        if (cc < 0 && cm >= 0 && cm == cp) {
+          smooth_col[ri] = cm;
+        } else if (cm >= 0 && cm == cp && cc != cm) {
+          smooth_col[ri] = cm;
+        }
+      }
+
+      std::array<uint32_t, 12> slice_rays{};
+      uint32_t valid_rays = 0u;
+      uint32_t transitions = 0u;
+      int first_valid = -1, prev_valid = -1;
+      for (uint32_t ri = 0u; ri < kRays; ++ri) {
+        const int c = smooth_col[ri];
+        if (c < 0 || static_cast<NamedColor>(c) == color.background_name) continue;
+        ++slice_rays[static_cast<size_t>(c)];
+        ++valid_rays;
+        if (first_valid < 0) first_valid = c;
+        if (prev_valid >= 0 && c != prev_valid) ++transitions;
+        prev_valid = c;
+      }
+      if (first_valid >= 0 && prev_valid >= 0 && first_valid != prev_valid) ++transitions;
+
+      std::vector<std::pair<NamedColor, uint32_t>> slices;
+      uint32_t chrom_slices = 0u;
+      uint32_t kept_rays = 0u;
+      for (size_t ci = 0u; ci < 12u; ++ci) {
+        if (slice_rays[ci] >= 4u) {  // >= 5.5% angular wedge
+          const auto nc = static_cast<NamedColor>(ci);
+          slices.emplace_back(nc, slice_rays[ci]);
+          kept_rays += slice_rays[ci];
+          if (nc != NamedColor::Black && nc != NamedColor::Gray && nc != NamedColor::White) {
+            ++chrom_slices;
+          }
+        }
+      }
+
+      if (slices.size() >= 2u && chrom_slices >= 1u && valid_rays >= (kRays * 75u) / 100u &&
+          kept_rays * 100u >= valid_rays * 82u && transitions >= 2u && transitions <= 16u) {
+        std::sort(slices.begin(), slices.end(), [](const auto& a, const auto& b) {
+          return a.second > b.second;
+        });
+        out.kind = ChartKind::PieChart;
+        out.pie_slices_pct.clear();
+        out.series_colors.clear();
+        for (size_t si = 0u; si < std::min<size_t>(6u, slices.size()); ++si) {
+          const uint8_t pct = static_cast<uint8_t>(std::clamp<uint32_t>(
+              static_cast<uint32_t>(std::lround(
+                  100.0 * static_cast<double>(slices[si].second) / static_cast<double>(kept_rays))),
+              1u, 99u));
+          out.pie_slices_pct.emplace_back(slices[si].first, pct);
+          if (out.series_colors.size() < 5u) out.series_colors.push_back(slices[si].first);
+        }
+        out.estimated_series_count = static_cast<uint32_t>(out.pie_slices_pct.size());
+        out.recommend_high_res_tier = true;
+        out.recommended_vision_tokens =
+            (static_cast<uint64_t>(src.width) * src.height >= 262144ull ||
+             out.pie_slices_pct.size() >= 4u)
+                ? kBiweaveTierUltra
+                : kBiweaveTierFine;
+        out.chart_content_bbox = geom.foreground_bbox.value_or(PixelRect{0u, 0u, src.width, src.height});
+        const uint32_t px0 = (dc.cx_px > dc.r_px * 1.25f)
+                                 ? static_cast<uint32_t>(dc.cx_px - dc.r_px * 1.25f)
+                                 : 0u;
+        const uint32_t py0 = (dc.cy_px > dc.r_px * 1.25f)
+                                 ? static_cast<uint32_t>(dc.cy_px - dc.r_px * 1.25f)
+                                 : 0u;
+        const uint32_t px1 = std::min(src.width, static_cast<uint32_t>(dc.cx_px + dc.r_px * 1.25f));
+        const uint32_t py1 = std::min(src.height, static_cast<uint32_t>(dc.cy_px + dc.r_px * 1.25f));
+        out.plot_axes_bbox = PixelRect{px0, py0, std::max(px0 + 1u, px1), std::max(py0 + 1u, py1)};
+        return out;
+      }
+    }
+  }
+
+  if (is_geometric_primitive(geom.layout_class)) {
+    return out;
+  }
 
   uint32_t best_x_gy = 0u;
   uint32_t best_x_span = 0u;
@@ -2483,7 +3054,16 @@ template <typename PixelSrc>
         for (uint32_t gx = rb_x0; gx < rb_x1; ++gx) below_fg += mask_at(gx, py);
         below_probes += (rb_x1 - rb_x0);
       }
-      if (below_probes > 0u && below_fg * 100u < below_probes * 35u) {
+      // Reject the bottom edge of a thick horizontal bar (where 3..5 rows above gy are >85% solid bar!).
+      uint32_t above_fg = 0u, above_probes = 0u;
+      const uint32_t ay_lo = (gy >= 5u) ? (gy - 5u) : 0u;
+      const uint32_t ay_hi = (gy >= 3u) ? (gy - 2u) : 0u;
+      for (uint32_t py = ay_lo; py < ay_hi; ++py) {
+        for (uint32_t gx = rb_x0; gx < rb_x1; ++gx) above_fg += mask_at(gx, py);
+        above_probes += (rb_x1 - rb_x0);
+      }
+      const bool not_thick_hbar = (above_probes == 0u || above_fg * 100u < above_probes * 84u);
+      if (not_thick_hbar && below_probes > 0u && below_fg * 100u < below_probes * 35u) {
         if (row_best >= best_x_span) {
           best_x_span = row_best;
           best_x_gy = gy;
@@ -2530,7 +3110,16 @@ template <typename PixelSrc>
         for (uint32_t gy = cb_y0; gy < cb_y1; ++gy) left_fg += mask_at(px, gy);
         left_probes += (cb_y1 - cb_y0);
       }
-      if (left_probes > 0u && left_fg * 100u < left_probes * 35u) {
+      // Reject the left edge of a thick vertical bar (where 3..5 cols right of gx are >85% solid bar!).
+      uint32_t right_fg = 0u, right_probes = 0u;
+      const uint32_t rx_lo = std::min<uint32_t>(gw, gx + 3u);
+      const uint32_t rx_hi = std::min<uint32_t>(gw, gx + 6u);
+      for (uint32_t px = rx_lo; px < rx_hi; ++px) {
+        for (uint32_t gy = cb_y0; gy < cb_y1; ++gy) right_fg += mask_at(px, gy);
+        right_probes += (cb_y1 - cb_y0);
+      }
+      const bool not_thick_vbar = (right_probes == 0u || right_fg * 100u < right_probes * 84u);
+      if (not_thick_vbar && left_probes > 0u && left_fg * 100u < left_probes * 35u) {
         if (col_best > best_y_span) {
           best_y_span = col_best;
           best_y_gx = gx;
@@ -2545,14 +3134,14 @@ template <typename PixelSrc>
   out.has_y_axis = (best_y_span >= (gh * 38u) / 100u);
 
   const uint32_t plot_x0 = out.has_y_axis ? std::min<uint32_t>(gw - 2u, best_y_gx + 2u)
-                                          : (out.has_x_axis ? x_span_x0 : (gw * 8u) / 100u);
+                                          : (out.has_x_axis ? x_span_x0 : (gw * 6u) / 100u);
   const uint32_t raw_x1 = out.has_x_axis ? std::max<uint32_t>(plot_x0 + 4u, x_span_x1)
-                                         : (gw * 94u) / 100u;
+                                         : (gw * 95u) / 100u;
   const uint32_t plot_x1 = std::min<uint32_t>(gw, raw_x1);
   const uint32_t plot_y0 = out.has_y_axis ? std::min<uint32_t>(gh - 1u, y_span_y0)
-                                          : (gh * 8u) / 100u;
+                                          : (gh * 6u) / 100u;
   const uint32_t raw_y1 = out.has_x_axis ? (best_x_gy > 2u ? best_x_gy - 1u : best_x_gy)
-                                         : (out.has_y_axis ? y_span_y1 : (gh * 88u) / 100u);
+                                         : (out.has_y_axis ? y_span_y1 : (gh * 92u) / 100u);
   const uint32_t plot_y1 = std::min<uint32_t>(gh, raw_y1);
   if (plot_x1 <= plot_x0 + 6u || plot_y1 <= plot_y0 + 6u) {
     return out;
@@ -2653,96 +3242,344 @@ template <typename PixelSrc>
     if (out.series_colors.size() >= 5u) break;
   }
 
-  auto count_vertical_bars = [&]() -> uint32_t {
-    std::vector<uint8_t> is_bar_col(plot_w, 0u);
-    const uint32_t min_bar_h = std::max<uint32_t>(4u, (plot_h * 12u) / 100u);
+  // If spatial detected a pure monochrome table grid (zero chromatic series colors), preserve table=RxC!
+  if (spatial.has_table_grid && out.series_colors.empty()) {
+    return out;
+  }
+
+  struct BarSpan {
+    uint32_t pos0 = 0u;
+    uint32_t pos1 = 0u;
+    uint32_t base = 0u;
+    uint32_t tip = 0u;
+    uint32_t length = 0u;
+    bool multi_color = false;
+  };
+
+  auto extract_vertical_bars = [&]() -> std::vector<BarSpan> {
+    const uint32_t min_bar_h = std::max<uint32_t>(4u, (plot_h * 11u) / 100u);
     const uint32_t base_band = std::max<uint32_t>(3u, plot_h / 10u);
+    struct ColRun {
+      bool valid = false;
+      uint32_t y0 = 0u;
+      uint32_t y1 = 0u;
+    };
+    std::vector<ColRun> col_runs(plot_w);
     for (uint32_t i = 0u; i < plot_w; ++i) {
       const uint32_t gx = plot_x0 + i;
-      uint32_t top_y = plot_y1;
-      uint32_t bot_y = plot_y0;
-      uint32_t fg = 0u;
+      // Longest contiguous vertical run (gap <= 1) automatically isolates the solid bar body from
+      // thin horizontal gridlines floating above the bar!
+      uint32_t best_len = 0u, best_y0 = 0u, best_y1 = 0u;
+      uint32_t cur_y0 = 0u, cur_y1 = 0u, cur_fg = 0u, gap = 0u;
       for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
         if (mask_at(gx, gy) != 0u) {
-          if (gy < top_y) top_y = gy;
-          bot_y = gy;
-          ++fg;
+          if (cur_fg == 0u) cur_y0 = gy;
+          cur_y1 = gy;
+          ++cur_fg;
+          gap = 0u;
+          const uint32_t span = (cur_y1 - cur_y0) + 1u;
+          if (span >= best_len && cur_fg * 100u >= span * 74u) {
+            best_len = span;
+            best_y0 = cur_y0;
+            best_y1 = cur_y1;
+          }
+        } else if (cur_fg > 0u && gap < 1u) {
+          ++gap;
+        } else {
+          cur_fg = 0u;
+          gap = 0u;
         }
       }
-      if (fg >= min_bar_h && bot_y + base_band >= plot_y1 - 1u) {
-        const uint32_t span = (bot_y - top_y) + 1u;
-        if (fg * 100u >= span * 74u) {
-          is_bar_col[i] = 1u;
+      if (best_len >= min_bar_h) {
+        if (!out.has_x_axis || (best_y1 + base_band >= plot_y1 - 1u)) {
+          col_runs[i] = ColRun{true, best_y0, best_y1};
         }
       }
     }
-    uint32_t bars = 0u, run = 0u;
+
+    std::vector<BarSpan> raw_bars;
     const uint32_t min_w = 2u;
     const uint32_t max_w = std::max<uint32_t>(4u, (plot_w * 28u) / 100u);
-    for (uint32_t i = 0u; i < plot_w; ++i) {
-      if (is_bar_col[i] != 0u) {
-        ++run;
-      } else if (run > 0u) {
-        if (run >= min_w && run <= max_w) ++bars;
-        run = 0u;
+    uint32_t i = 0u;
+    while (i < plot_w) {
+      if (!col_runs[i].valid) {
+        ++i;
+        continue;
+      }
+      uint32_t j = i + 1u;
+      while (j < plot_w && col_runs[j].valid &&
+             std::abs(static_cast<int>(col_runs[j].y1) - static_cast<int>(col_runs[i].y1)) <= 3 &&
+             std::abs(static_cast<int>(col_runs[j].y0) - static_cast<int>(col_runs[i].y0)) <= 3) {
+        ++j;
+      }
+      const uint32_t w = j - i;
+      if (w >= min_w && w <= max_w) {
+        std::vector<uint32_t> y0s, y1s;
+        y0s.reserve(w);
+        y1s.reserve(w);
+        for (uint32_t k = i; k < j; ++k) {
+          y0s.push_back(col_runs[k].y0);
+          y1s.push_back(col_runs[k].y1);
+        }
+        std::sort(y0s.begin(), y0s.end());
+        std::sort(y1s.begin(), y1s.end());
+        const uint32_t top_med = y0s[w / 2u];
+        const uint32_t bot_med = y1s[w / 2u];
+        if (bot_med > top_med) {
+          const uint32_t mid_gx = plot_x0 + i + w / 2u;
+          const uint32_t sx = std::min(src.width - 1u, mid_gx * grid.stride_x);
+          uint32_t c_mask = 0u;
+          std::array<uint32_t, 12> bar_ch{};
+          for (uint32_t gy = top_med; gy <= bot_med; ++gy) {
+            const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+            const auto px = src.pixel_u8(sx, sy);
+            if (rgb_linf_dist(px, color.background_rgb) < 36u) continue;
+            const auto nc = classify_rgb_fast(px);
+            if (nc != NamedColor::Black && nc != NamedColor::Gray && nc != NamedColor::White) {
+              ++bar_ch[static_cast<size_t>(nc)];
+            }
+          }
+          for (size_t ci = 0u; ci < 12u; ++ci) {
+            if (bar_ch[ci] >= 3u) c_mask |= (1u << ci);
+          }
+          uint32_t n_cols = 0u;
+          for (size_t ci = 0u; ci < 12u; ++ci) {
+            if ((c_mask & (1u << ci)) != 0u) ++n_cols;
+          }
+          raw_bars.push_back(BarSpan{
+              plot_x0 + i, plot_x0 + j, bot_med, top_med, (bot_med - top_med) + 1u, n_cols >= 2u});
+        }
+      }
+      i = j;
+    }
+
+    if (raw_bars.empty()) return {};
+    if (out.has_x_axis) return raw_bars;
+    if (out.gridline_rows == 0u && geom.object_count < 3u) return {};
+
+    // Reject multi-object canvases dominated by non-rectangular primitives (circles/diamonds/triangles).
+    uint32_t non_rect_prims = 0u;
+    for (const auto& obj : spatial.objects) {
+      if (obj.shape == ShapeLayoutClass::Circle ||
+          obj.shape == ShapeLayoutClass::Diamond ||
+          obj.shape == ShapeLayoutClass::Triangle) {
+        ++non_rect_prims;
       }
     }
-    if (run >= min_w && run <= max_w) ++bars;
-    return bars;
+    if (out.gridline_rows == 0u && non_rect_prims >= 2u) return {};
+
+    const uint32_t base_tol = std::max<uint32_t>(3u, gh / 28u);
+    std::vector<BarSpan> best_cluster;
+    for (const auto& anchor : raw_bars) {
+      if (anchor.base < (gh * 38u) / 100u) continue;
+      std::vector<BarSpan> cl;
+      uint32_t min_bw = UINT32_MAX, max_bw = 0u;
+      uint32_t min_len = UINT32_MAX, max_len = 0u;
+      for (const auto& b : raw_bars) {
+        if (std::abs(static_cast<int>(b.base) - static_cast<int>(anchor.base)) <=
+            static_cast<int>(base_tol)) {
+          cl.push_back(b);
+          const uint32_t bw = b.pos1 - b.pos0;
+          min_bw = std::min(min_bw, bw);
+          max_bw = std::max(max_bw, bw);
+          min_len = std::min(min_len, b.length);
+          max_len = std::max(max_len, b.length);
+        }
+      }
+      const uint32_t min_var = std::max<uint32_t>(3u, max_len / 8u);
+      const bool slender_bars =
+          (max_len * grid.stride_y >= max_bw * grid.stride_x) && (max_bw * 100u <= plot_w * 28u);
+      if (cl.size() > best_cluster.size() && max_bw <= min_bw * 2u + 3u &&
+          slender_bars && (out.gridline_rows >= 2u || max_len >= min_len + min_var)) {
+        best_cluster = std::move(cl);
+      }
+    }
+    return best_cluster;
   };
 
-  auto count_horizontal_bars = [&]() -> uint32_t {
-    if (!out.has_y_axis) return 0u;
-    std::vector<uint8_t> is_bar_row(plot_h, 0u);
+  auto extract_horizontal_bars = [&]() -> std::vector<BarSpan> {
     const uint32_t min_bar_w = std::max<uint32_t>(4u, (plot_w * 12u) / 100u);
     const uint32_t base_band = std::max<uint32_t>(3u, plot_w / 10u);
+    struct RowRun {
+      bool valid = false;
+      uint32_t x0 = 0u;
+      uint32_t x1 = 0u;
+    };
+    std::vector<RowRun> row_runs(plot_h);
     for (uint32_t i = 0u; i < plot_h; ++i) {
       const uint32_t gy = plot_y0 + i;
-      uint32_t left_x = plot_x1;
-      uint32_t right_x = plot_x0;
-      uint32_t fg = 0u;
+      uint32_t best_len = 0u, best_x0 = 0u, best_x1 = 0u;
+      uint32_t cur_x0 = 0u, cur_x1 = 0u, cur_fg = 0u, gap = 0u;
       for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
         if (mask_at(gx, gy) != 0u) {
-          if (gx < left_x) left_x = gx;
-          right_x = gx;
-          ++fg;
+          if (cur_fg == 0u) cur_x0 = gx;
+          cur_x1 = gx;
+          ++cur_fg;
+          gap = 0u;
+          const uint32_t span = (cur_x1 - cur_x0) + 1u;
+          if (span > best_len && cur_fg * 100u >= span * 80u) {
+            best_len = span;
+            best_x0 = cur_x0;
+            best_x1 = cur_x1;
+          }
+        } else if (cur_fg > 0u && gap < 1u) {
+          ++gap;
+        } else {
+          cur_fg = 0u;
+          gap = 0u;
         }
       }
-      if (fg >= min_bar_w && left_x <= plot_x0 + base_band) {
-        const uint32_t span = (right_x - left_x) + 1u;
-        if (fg * 100u >= span * 74u) {
-          is_bar_row[i] = 1u;
+      if (best_len >= min_bar_w) {
+        if (!out.has_y_axis || (best_x0 <= plot_x0 + base_band)) {
+          row_runs[i] = RowRun{true, best_x0, best_x1};
         }
       }
     }
-    uint32_t bars = 0u, run = 0u;
-    const uint32_t min_h = 2u;
-    const uint32_t max_h = std::max<uint32_t>(4u, (plot_h * 28u) / 100u);
-    for (uint32_t i = 0u; i < plot_h; ++i) {
-      if (is_bar_row[i] != 0u) {
-        ++run;
-      } else if (run > 0u) {
-        if (run >= min_h && run <= max_h) ++bars;
-        run = 0u;
+
+    std::vector<BarSpan> raw_bars;
+    const uint32_t min_h = out.has_y_axis ? 2u : 3u;
+    const uint32_t max_h = std::max<uint32_t>(4u, (plot_h * 26u) / 100u);
+    uint32_t i = 0u;
+    while (i < plot_h) {
+      if (!row_runs[i].valid) {
+        ++i;
+        continue;
+      }
+      uint32_t j = i + 1u;
+      while (j < plot_h && row_runs[j].valid &&
+             std::abs(static_cast<int>(row_runs[j].x0) - static_cast<int>(row_runs[i].x0)) <= 3 &&
+             std::abs(static_cast<int>(row_runs[j].x1) - static_cast<int>(row_runs[i].x1)) <= 3) {
+        ++j;
+      }
+      const uint32_t h = j - i;
+      if (h >= min_h && h <= max_h) {
+        std::vector<uint32_t> x0s, x1s;
+        x0s.reserve(h);
+        x1s.reserve(h);
+        for (uint32_t k = i; k < j; ++k) {
+          x0s.push_back(row_runs[k].x0);
+          x1s.push_back(row_runs[k].x1);
+        }
+        std::sort(x0s.begin(), x0s.end());
+        std::sort(x1s.begin(), x1s.end());
+        const uint32_t left_med = x0s[h / 2u];
+        const uint32_t right_med = x1s[h / 2u];
+        if (right_med > left_med) {
+          const uint32_t mid_gy = plot_y0 + i + h / 2u;
+          const uint32_t sy = std::min(src.height - 1u, mid_gy * grid.stride_y);
+          uint32_t c_mask = 0u;
+          std::array<uint32_t, 12> bar_ch{};
+          for (uint32_t gx = left_med; gx <= right_med; ++gx) {
+            const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+            const auto px = src.pixel_u8(sx, sy);
+            if (rgb_linf_dist(px, color.background_rgb) < 36u) continue;
+            const auto nc = classify_rgb_fast(px);
+            if (nc != NamedColor::Black && nc != NamedColor::Gray && nc != NamedColor::White) {
+              ++bar_ch[static_cast<size_t>(nc)];
+            }
+          }
+          for (size_t ci = 0u; ci < 12u; ++ci) {
+            if (bar_ch[ci] >= 3u) c_mask |= (1u << ci);
+          }
+          uint32_t n_cols = 0u;
+          for (size_t ci = 0u; ci < 12u; ++ci) {
+            if ((c_mask & (1u << ci)) != 0u) ++n_cols;
+          }
+          raw_bars.push_back(BarSpan{
+              plot_y0 + i, plot_y0 + j, left_med, right_med, (right_med - left_med) + 1u, n_cols >= 2u});
+        }
+      }
+      i = j;
+    }
+
+    if (raw_bars.empty()) return {};
+    if (out.has_y_axis) return raw_bars;
+    if (out.gridline_cols == 0u && geom.object_count < 3u) return {};
+
+    if (out.series_colors.empty()) return {};
+    const uint32_t base_tol = std::max<uint32_t>(3u, gw / 28u);
+    std::vector<BarSpan> best_cluster;
+    for (const auto& anchor : raw_bars) {
+      if (anchor.base > (gw * 45u) / 100u) continue;
+      std::vector<BarSpan> cl;
+      uint32_t min_bh = UINT32_MAX, max_bh = 0u;
+      uint32_t min_len = UINT32_MAX, max_len = 0u;
+      for (const auto& b : raw_bars) {
+        if (std::abs(static_cast<int>(b.base) - static_cast<int>(anchor.base)) <=
+            static_cast<int>(base_tol)) {
+          cl.push_back(b);
+          const uint32_t bh = b.pos1 - b.pos0;
+          min_bh = std::min(min_bh, bh);
+          max_bh = std::max(max_bh, bh);
+          min_len = std::min(min_len, b.length);
+          max_len = std::max(max_len, b.length);
+        }
+      }
+      const uint32_t min_var = std::max<uint32_t>(3u, max_len / 8u);
+      const bool slender_bars =
+          (max_len * grid.stride_x >= max_bh * grid.stride_y) && (max_bh * 100u <= plot_h * 26u);
+      if (cl.size() > best_cluster.size() && max_bh <= min_bh * 2u + 3u &&
+          slender_bars && (out.gridline_cols >= 2u || max_len >= min_len + min_var)) {
+        best_cluster = std::move(cl);
       }
     }
-    if (run >= min_h && run <= max_h) ++bars;
-    return bars;
+    return best_cluster;
   };
 
-  const uint32_t v_bars = count_vertical_bars();
-  const uint32_t h_bars = count_horizontal_bars();
+  const auto v_bar_spans = extract_vertical_bars();
+  const auto h_bar_spans = extract_horizontal_bars();
+  const uint32_t v_bars = static_cast<uint32_t>(v_bar_spans.size());
+  const uint32_t h_bars = static_cast<uint32_t>(h_bar_spans.size());
   const bool has_xy_axes = (out.has_x_axis && out.has_y_axis);
+  const bool has_axis_or_grid = (out.has_x_axis || out.has_y_axis || out.gridline_rows >= 2u || out.gridline_cols >= 2u);
 
-  if (v_bars >= 3u || (has_xy_axes && v_bars >= 2u)) {
+  auto populate_bar_profile = [&](const std::vector<BarSpan>& spans) {
+    uint32_t max_len = 1u;
+    uint32_t min_len = UINT32_MAX;
+    size_t max_idx = 0u, min_idx = 0u;
+    bool stacked = false;
+    for (size_t bi = 0u; bi < spans.size(); ++bi) {
+      if (spans[bi].length > max_len) {
+        max_len = spans[bi].length;
+        max_idx = bi;
+      }
+      if (spans[bi].length < min_len) {
+        min_len = spans[bi].length;
+        min_idx = bi;
+      }
+      if (spans[bi].multi_color) stacked = true;
+    }
+    out.max_bar_1based = static_cast<uint32_t>(max_idx + 1u);
+    out.min_bar_1based = static_cast<uint32_t>(min_idx + 1u);
+    out.is_stacked_or_grouped = stacked;
+    const size_t n_emit = std::min<size_t>(12u, spans.size());
+    out.bar_lengths_pct.reserve(n_emit);
+    for (size_t bi = 0u; bi < n_emit; ++bi) {
+      const uint8_t pct = static_cast<uint8_t>(std::clamp<uint32_t>(
+          static_cast<uint32_t>(std::lround(
+              100.0 * static_cast<double>(spans[bi].length) / static_cast<double>(max_len))),
+          1u, 100u));
+      out.bar_lengths_pct.push_back(pct);
+    }
+  };
+
+  if (v_bars >= 3u || ((has_xy_axes || (has_axis_or_grid && !out.series_colors.empty() &&
+                                        geom.layout_class != ShapeLayoutClass::SingleGlyph)) &&
+                       v_bars >= 2u)) {
     out.kind = ChartKind::BarChart;
     out.bars_vertical = true;
     out.estimated_bar_count = v_bars;
-  } else if (h_bars >= 3u || (has_xy_axes && h_bars >= 2u)) {
+    populate_bar_profile(v_bar_spans);
+  } else if (h_bars >= 3u || ((has_xy_axes || (has_axis_or_grid && !out.series_colors.empty() &&
+                                               geom.layout_class != ShapeLayoutClass::SingleGlyph)) &&
+                              h_bars >= 2u)) {
     out.kind = ChartKind::BarChart;
     out.bars_vertical = false;
     out.estimated_bar_count = h_bars;
-  } else if (has_xy_axes && plot_fg_total >= 12u) {
+    populate_bar_profile(h_bar_spans);
+  } else if ((has_xy_axes || (has_axis_or_grid && !out.series_colors.empty() &&
+                              geom.layout_class != ShapeLayoutClass::SingleGlyph)) &&
+             plot_fg_total >= 12u) {
     uint32_t small_markers = 0u;
     uint32_t thin_curve_cols = 0u;
     const uint32_t max_dot_area = std::max<uint32_t>(12u, (plot_w * plot_h) / 180u);
@@ -2755,10 +3592,32 @@ template <typename PixelSrc>
         }
       }
     }
+    const bool use_chrom_curve = (chrom_total >= 18u);
+    std::array<double, 4> q_sum{0.0, 0.0, 0.0, 0.0};
+    std::array<uint32_t, 4> q_cnt{0u, 0u, 0u, 0u};
     for (uint32_t gx = plot_x0; gx < plot_x1; ++gx) {
       uint32_t col_fg = 0u;
-      for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) col_fg += mask_at(gx, gy);
-      if (col_fg >= 1u && col_fg <= std::max<uint32_t>(6u, plot_h / 12u)) {
+      const size_t qi = std::min<size_t>(3u, ((gx - plot_x0) * 4u) / std::max<uint32_t>(1u, plot_w));
+      for (uint32_t gy = plot_y0; gy < plot_y1; ++gy) {
+        if (mask_at(gx, gy) == 0u) continue;
+        if (use_chrom_curve) {
+          const uint32_t sx = std::min(src.width - 1u, gx * grid.stride_x);
+          const uint32_t sy = std::min(src.height - 1u, gy * grid.stride_y);
+          const auto p = src.pixel_u8(sx, sy);
+          if (rgb_linf_dist(p, color.background_rgb) < 36u) continue;
+          const auto nc = classify_rgb_fast(p);
+          if (nc == NamedColor::Black || nc == NamedColor::Gray ||
+              nc == NamedColor::White || nc == color.background_name) {
+            continue;
+          }
+        }
+        ++col_fg;
+        const double elev = 100.0 * static_cast<double>(plot_y1 - 1u - gy) /
+                            static_cast<double>(std::max<uint32_t>(1u, plot_h - 1u));
+        q_sum[qi] += elev;
+        ++q_cnt[qi];
+      }
+      if (col_fg >= 1u && col_fg <= std::max<uint32_t>(6u, plot_h / 10u)) {
         ++thin_curve_cols;
       }
     }
@@ -2766,19 +3625,55 @@ template <typename PixelSrc>
       out.kind = ChartKind::ScatterPlot;
     } else if (thin_curve_cols * 100u >= plot_w * 32u) {
       out.kind = ChartKind::LinePlot;
+      if (q_cnt[0] > 0u && q_cnt[1] > 0u && q_cnt[2] > 0u && q_cnt[3] > 0u) {
+        std::array<int, 4> qv{};
+        for (size_t qi = 0u; qi < 4u; ++qi) {
+          qv[qi] = std::clamp(static_cast<int>(std::lround(q_sum[qi] / static_cast<double>(q_cnt[qi]))), 0, 100);
+          out.line_quartile_heights_pct[qi] = static_cast<uint8_t>(qv[qi]);
+        }
+        const int q_min = std::min(std::min(qv[0], qv[1]), std::min(qv[2], qv[3]));
+        const int q_max = std::max(std::max(qv[0], qv[1]), std::max(qv[2], qv[3]));
+        const int mid_max = std::max(qv[1], qv[2]);
+        const int mid_min = std::min(qv[1], qv[2]);
+        const int end_max = std::max(qv[0], qv[3]);
+        const int end_min = std::min(qv[0], qv[3]);
+        if (q_max - q_min <= 8) {
+          out.primary_trend = LineTrend::Flat;
+        } else if (qv[3] >= qv[0] + 10 && qv[1] >= qv[0] - 5 && qv[2] >= qv[1] - 5 && qv[3] >= qv[2] - 5) {
+          out.primary_trend = LineTrend::Rising;
+        } else if (qv[0] >= qv[3] + 10 && qv[1] <= qv[0] + 5 && qv[2] <= qv[1] + 5 && qv[3] <= qv[2] + 5) {
+          out.primary_trend = LineTrend::Falling;
+        } else if (mid_max >= end_max + 10) {
+          out.primary_trend = LineTrend::Peaked;
+        } else if (mid_min + 10 <= end_min) {
+          out.primary_trend = LineTrend::Valley;
+        } else {
+          out.primary_trend = LineTrend::Mixed;
+        }
+      }
     }
   } else if (!has_xy_axes &&
+             !spatial.has_table_grid &&
              geom.layout_class != ShapeLayoutClass::TextDocument &&
              geom.layout_class != ShapeLayoutClass::SingleGlyph &&
              text_budget.est_text_line_count <= 8u) {
     uint32_t box_nodes = 0u;
+    uint32_t non_box_prims = 0u;
     uint32_t zone_mask = 0u;
-    for (const auto& c : grid.components) {
+    for (size_t ci = 0u; ci < grid.components.size(); ++ci) {
+      const auto& c = grid.components[ci];
       const uint32_t cw = (c.x1 > c.x0) ? (c.x1 - c.x0) : 0u;
       const uint32_t ch = (c.y1 > c.y0) ? (c.y1 - c.y0) : 0u;
       if (cw >= std::max<uint32_t>(6u, gw / 14u) && cw <= (gw * 75u) / 100u &&
           ch >= std::max<uint32_t>(5u, gh / 16u) && ch <= (gh * 65u) / 100u &&
           c.area >= 12u) {
+        const auto cm = analyze_component_geometry(grid, static_cast<uint32_t>(ci + 1u), c);
+        if (cm.shape == ShapeLayoutClass::Circle ||
+            cm.shape == ShapeLayoutClass::Triangle ||
+            cm.shape == ShapeLayoutClass::Diamond) {
+          ++non_box_prims;
+          continue;
+        }
         ++box_nodes;
         const float cx = (static_cast<float>(c.x0 + c.x1) * 0.5f) / static_cast<float>(gw);
         const float cy = (static_cast<float>(c.y0 + c.y1) * 0.5f) / static_cast<float>(gh);
@@ -2789,7 +3684,7 @@ template <typename PixelSrc>
     for (uint32_t z = 0u; z < 9u; ++z) {
       if ((zone_mask & (1u << z)) != 0u) ++distinct_zones;
     }
-    if (box_nodes >= 3u && distinct_zones >= 2u) {
+    if (box_nodes >= 3u && distinct_zones >= 2u && non_box_prims == 0u) {
       out.kind = ChartKind::DiagramFlow;
     }
   }
@@ -2797,13 +3692,31 @@ template <typename PixelSrc>
   if (out.kind != ChartKind::None) {
     out.estimated_series_count = std::max<uint32_t>(1u, static_cast<uint32_t>(out.series_colors.size()));
     out.recommend_high_res_tier = true;
-    const bool dense_chart =
-        (out.estimated_bar_count >= 6u) ||
+    const bool dense_or_hires_chart =
+        (static_cast<uint64_t>(src.width) * src.height >= 262144ull) ||
+        (text_budget.est_glyph_height_px > 0.0f && text_budget.est_glyph_height_px < 24.0f) ||
+        (out.estimated_bar_count >= 5u) ||
         (out.estimated_series_count >= 3u) ||
-        (out.x_tick_count >= 5u) ||
-        (out.y_tick_count >= 5u) ||
-        (text_budget.est_text_line_count >= 4u);
-    out.recommended_vision_tokens = dense_chart ? kBiweaveTierUltra : kBiweaveTierFine;
+        (out.x_tick_count >= 4u) ||
+        (out.y_tick_count >= 4u) ||
+        (text_budget.est_text_line_count >= 3u);
+    out.recommended_vision_tokens = dense_or_hires_chart ? kBiweaveTierUltra : kBiweaveTierFine;
+    out.chart_content_bbox = geom.foreground_bbox.value_or(PixelRect{0u, 0u, src.width, src.height});
+
+    const uint32_t pad_left_px = std::max<uint32_t>(24u, (src.width * 12u) / 100u);
+    const uint32_t pad_bot_px = std::max<uint32_t>(24u, (src.height * 14u) / 100u);
+    const uint32_t pad_top_px = std::max<uint32_t>(12u, (src.height * 6u) / 100u);
+    const uint32_t pad_rt_px = std::max<uint32_t>(12u, (src.width * 6u) / 100u);
+    const uint32_t px0_raw = plot_x0 * grid.stride_x;
+    const uint32_t py0_raw = plot_y0 * grid.stride_y;
+    const uint32_t px1_raw = std::min(src.width, plot_x1 * grid.stride_x);
+    const uint32_t py1_raw = std::min(src.height, plot_y1 * grid.stride_y);
+    out.plot_axes_bbox = PixelRect{
+        (px0_raw > pad_left_px) ? (px0_raw - pad_left_px) : 0u,
+        (py0_raw > pad_top_px) ? (py0_raw - pad_top_px) : 0u,
+        std::min(src.width, px1_raw + pad_rt_px),
+        std::min(src.height, py1_raw + pad_bot_px),
+    };
   }
   return out;
 }
@@ -2938,6 +3851,13 @@ struct VisualGeometryDeterminist {
     out.ocr_quality = ocr_qual;
     out.chart = detail::analyze_chart_structure_impl(
         src, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    if (out.chart.kind == ChartKind::PieChart && is_geometric_primitive(out.geometry.layout_class)) {
+      out.geometry.layout_class = ShapeLayoutClass::MultiObject;
+    }
+    if (out.chart.kind != ChartKind::None && out.text_budget.roi_plan.has_value() &&
+        out.text_budget.roi_plan->area_ratio >= 0.30f) {
+      out.text_budget.roi_plan->recommend_crop = false;
+    }
     if (out.chart.recommend_high_res_tier &&
         out.text_budget.recommended_vision_max_tokens < out.chart.recommended_vision_tokens) {
       out.text_budget.recommended_vision_max_tokens = out.chart.recommended_vision_tokens;
@@ -3028,7 +3948,11 @@ struct VisualGeometryDeterminist {
     const bool clean_chart_or_table =
         (out.border_uniformity >= 0.65f &&
          (out.chart.kind != ChartKind::None || out.spatial.has_table_grid));
-    out.is_natural_photo = !(flat_graphic || clean_doc_or_scan || clean_chart_or_table);
+    const bool clean_primitive_or_multi =
+        (out.border_uniformity >= 0.74f &&
+         (is_geometric_primitive(out.geometry.layout_class) ||
+          out.geometry.layout_class == ShapeLayoutClass::MultiObject));
+    out.is_natural_photo = !(flat_graphic || clean_doc_or_scan || clean_chart_or_table || clean_primitive_or_multi);
   }
 
   // Zero-CPU pre-resize ImageBuffer entry point: computes exact Biweave smart_resize grid in O(1)
@@ -3114,6 +4038,13 @@ struct VisualGeometryDeterminist {
     out.ocr_quality = ocr_qual;
     out.chart = detail::analyze_chart_structure_impl(
         src, out.color, fg_grid, out.geometry, out.text_budget, out.spatial);
+    if (out.chart.kind == ChartKind::PieChart && is_geometric_primitive(out.geometry.layout_class)) {
+      out.geometry.layout_class = ShapeLayoutClass::MultiObject;
+    }
+    if (out.chart.kind != ChartKind::None && out.text_budget.roi_plan.has_value() &&
+        out.text_budget.roi_plan->area_ratio >= 0.30f) {
+      out.text_budget.roi_plan->recommend_crop = false;
+    }
     if (out.chart.recommend_high_res_tier &&
         out.text_budget.recommended_vision_max_tokens < out.chart.recommended_vision_tokens) {
       out.text_budget.recommended_vision_max_tokens = out.chart.recommended_vision_tokens;
@@ -3159,7 +4090,7 @@ struct VisualGeometryDeterminist {
     return format_grounded_header(f);
   }
 
-  // Grounded single-line visual fact header (color, shape/layout, text metrics, tight ROI, escalation tier).
+  // Grounded single-line visual fact header (color, shape/layout, chart profiles, counting & zones).
   [[nodiscard]] static std::string format_grounded_header(const VisualItemFacts& f) {
     char buf[256];
     std::snprintf(
@@ -3182,11 +4113,15 @@ struct VisualGeometryDeterminist {
     }
 
     const auto cls_str = shape_layout_str(f.geometry.layout_class);
+    const uint32_t disp_objs =
+        (f.spatial.distinct_object_count >= 2u && f.geometry.layout_class == ShapeLayoutClass::MultiObject)
+            ? f.spatial.distinct_object_count
+            : f.geometry.object_count;
     std::snprintf(
         buf, sizeof(buf), " %s=%.*s objects=%u",
         is_geometric_primitive(f.geometry.layout_class) ? "shape" : "layout",
         static_cast<int>(cls_str.size()), cls_str.data(),
-        f.geometry.object_count);
+        disp_objs);
     s += buf;
 
     if (f.text_budget.est_text_line_count > 0u && f.text_budget.glyph_component_count >= 4u) {
@@ -3223,8 +4158,42 @@ struct VisualGeometryDeterminist {
       s += " chart=";
       s.append(ck.data(), ck.size());
       if (f.chart.kind == ChartKind::BarChart && f.chart.estimated_bar_count > 0u) {
+        s += f.chart.bars_vertical ? " bar_orient=vertical" : " bar_orient=horizontal";
         std::snprintf(buf, sizeof(buf), " bars=%u", f.chart.estimated_bar_count);
         s += buf;
+        if (!f.chart.bar_lengths_pct.empty()) {
+          s += " rel_bars=";
+          for (size_t bi = 0u; bi < f.chart.bar_lengths_pct.size(); ++bi) {
+            if (bi > 0u) s.push_back(',');
+            s += std::to_string(static_cast<unsigned>(f.chart.bar_lengths_pct[bi]));
+          }
+          std::snprintf(buf, sizeof(buf), " max_bar=%u min_bar=%u",
+                        f.chart.max_bar_1based, f.chart.min_bar_1based);
+          s += buf;
+        }
+        if (f.chart.is_stacked_or_grouped) {
+          s += " stacked=1";
+        }
+      } else if (f.chart.kind == ChartKind::LinePlot && f.chart.primary_trend != LineTrend::None) {
+        const auto tr = line_trend_str(f.chart.primary_trend);
+        s += " trend=";
+        s.append(tr.data(), tr.size());
+        std::snprintf(buf, sizeof(buf), " quartiles=%u,%u,%u,%u",
+                      static_cast<unsigned>(f.chart.line_quartile_heights_pct[0]),
+                      static_cast<unsigned>(f.chart.line_quartile_heights_pct[1]),
+                      static_cast<unsigned>(f.chart.line_quartile_heights_pct[2]),
+                      static_cast<unsigned>(f.chart.line_quartile_heights_pct[3]));
+        s += buf;
+      } else if (f.chart.kind == ChartKind::PieChart && !f.chart.pie_slices_pct.empty()) {
+        s += " slices=";
+        for (size_t si = 0u; si < f.chart.pie_slices_pct.size(); ++si) {
+          if (si > 0u) s.push_back(',');
+          const auto cn = named_color_str(f.chart.pie_slices_pct[si].first);
+          s.append(cn.data(), cn.size());
+          std::snprintf(buf, sizeof(buf), ":%u%%",
+                        static_cast<unsigned>(f.chart.pie_slices_pct[si].second));
+          s += buf;
+        }
       }
       if (f.chart.estimated_series_count > 0u) {
         std::snprintf(buf, sizeof(buf), " series=%u", f.chart.estimated_series_count);
@@ -3232,13 +4201,56 @@ struct VisualGeometryDeterminist {
       }
       if (f.chart.has_x_axis && f.chart.has_y_axis) {
         s += " axes=xy";
+      } else if (f.chart.has_x_axis) {
+        s += " axes=x";
+      } else if (f.chart.has_y_axis) {
+        s += " axes=y";
       }
     }
     if (f.spatial.objects.size() >= 2u &&
         f.geometry.layout_class != ShapeLayoutClass::TextDocument &&
-        !f.spatial.has_table_grid) {
+        !f.spatial.has_table_grid &&
+        (f.chart.kind == ChartKind::None || f.chart.kind == ChartKind::DiagramFlow)) {
+      // Grouped (color, shape) counts for multi-object counting queries.
+      struct GroupCount {
+        NamedColor color;
+        ShapeLayoutClass shape;
+        uint32_t count;
+      };
+      std::vector<GroupCount> groups;
+      uint32_t prim_hits = 0u;
+      for (const auto& obj : f.spatial.objects) {
+        if (is_geometric_primitive(obj.shape)) ++prim_hits;
+        bool found = false;
+        for (auto& g : groups) {
+          if (g.color == obj.color && g.shape == obj.shape) {
+            ++g.count;
+            found = true;
+            break;
+          }
+        }
+        if (!found) groups.push_back(GroupCount{obj.color, obj.shape, 1u});
+      }
+      if (prim_hits > 0u) {
+        std::sort(groups.begin(), groups.end(), [](const GroupCount& a, const GroupCount& b) {
+          if (a.count != b.count) return a.count > b.count;
+          if (a.color != b.color) return static_cast<uint8_t>(a.color) < static_cast<uint8_t>(b.color);
+          return static_cast<uint8_t>(a.shape) < static_cast<uint8_t>(b.shape);
+        });
+        s += " counts=";
+        for (size_t gi = 0u; gi < std::min<size_t>(6u, groups.size()); ++gi) {
+          if (gi > 0u) s.push_back(',');
+          const auto cn = named_color_str(groups[gi].color);
+          const auto sn = shape_layout_str(groups[gi].shape);
+          s += std::to_string(groups[gi].count) + "*";
+          s.append(cn.data(), cn.size());
+          s.push_back('_');
+          s.append(sn.data(), sn.size());
+        }
+      }
+
       s += " zones=";
-      const size_t nz = std::min<size_t>(f.spatial.objects.size(), 4u);
+      const size_t nz = std::min<size_t>(f.spatial.objects.size(), 8u);
       for (size_t i = 0u; i < nz; ++i) {
         if (i > 0u) s.push_back(',');
         const auto zn = spatial_zone_str(f.spatial.objects[i].zone);
@@ -3246,6 +4258,32 @@ struct VisualGeometryDeterminist {
         s.append(zn.data(), zn.size());
         s.push_back(':');
         s.append(cn.data(), cn.size());
+        if (is_geometric_primitive(f.spatial.objects[i].shape)) {
+          const auto sn = shape_layout_str(f.spatial.objects[i].shape);
+          s.push_back('(');
+          s.append(sn.data(), sn.size());
+          s.push_back(')');
+        }
+      }
+
+      if (f.spatial.objects.size() <= 6u) {
+        std::vector<size_t> lr_idx(f.spatial.objects.size());
+        for (size_t i = 0u; i < lr_idx.size(); ++i) lr_idx[i] = i;
+        std::sort(lr_idx.begin(), lr_idx.end(), [&](size_t a, size_t b) {
+          return f.spatial.objects[a].norm_cx < f.spatial.objects[b].norm_cx;
+        });
+        s += " order_lr=";
+        for (size_t i = 0u; i < lr_idx.size(); ++i) {
+          if (i > 0u) s.push_back(',');
+          const auto& obj = f.spatial.objects[lr_idx[i]];
+          const auto cn = named_color_str(obj.color);
+          s.append(cn.data(), cn.size());
+          if (is_geometric_primitive(obj.shape)) {
+            const auto sn = shape_layout_str(obj.shape);
+            s.push_back('_');
+            s.append(sn.data(), sn.size());
+          }
+        }
       }
     }
     if (f.tiling.tile_mode == VisualTileMode::OverviewPlusStrips && !f.tiling.strip_rects.empty()) {
@@ -4077,7 +5115,7 @@ struct AcousticProsodyDeterminist {
     std::string out(head);
     if (opt_facts != nullptr && !opt_facts->pure_speech_only && !opt_facts->ast_events.empty()) {
       out += " events=\"";
-      const size_t n = std::min<size_t>(opt_facts->ast_events.size(), 4u);
+      const size_t n = std::min<size_t>(opt_facts->ast_events.size(), 5u);
       for (size_t i = 0u; i < n; ++i) {
         if (i > 0u) out += ", ";
         char pbuf[16];
@@ -4739,16 +5777,74 @@ struct VisualZoomEscalation {
     return conf >= kZoom1SoloConfMin && u <= kZoom1SoloNllMax;
   }
 
+  // Pure-physics detail-verification detector: charts, tables, and dense micro-print (<20px glyphs)
+  // must verify overview guesses with a high-resolution Look-Closer zoom pass.
+  [[nodiscard]] static bool requires_detail_verification(const VisualItemFacts& vf) noexcept {
+    if (vf.chart.kind != ChartKind::None || vf.spatial.has_table_grid) {
+      return true;
+    }
+    if (!vf.is_natural_photo &&
+        vf.text_budget.glyph_component_count >= 14u &&
+        vf.text_budget.est_glyph_height_px > 0.0f &&
+        vf.text_budget.est_glyph_height_px < 20.0f) {
+      return true;
+    }
+    return false;
+  }
+
+  // Cardinality-invariant Bayes-factor threshold: maps a reference 4-choice probability threshold
+  // tau_4 to choice cardinality K >= 2 at constant Bayes factor B_4 = 3*tau_4 / (1 - tau_4)
+  // against uniform chance 1/K (yielding exact tau_4 for K >= 4, ~0.810 for K=3, ~0.895 for K=2).
+  [[nodiscard]] static double cardinality_calibrated_threshold(
+      double base_thr_k4, size_t num_choices) noexcept {
+    if (base_thr_k4 <= 0.0) return 0.0;
+    if (base_thr_k4 >= 0.999) return 0.999;
+    if (num_choices >= 4u) return base_thr_k4;
+    const double km1 = static_cast<double>(std::max<size_t>(1u, num_choices > 0u ? num_choices - 1u : 1u));
+    const double bayes_k4 = (3.0 * base_thr_k4) / std::max(1e-6, 1.0 - base_thr_k4);
+    return std::max(base_thr_k4, bayes_k4 / (km1 + bayes_k4));
+  }
+
+  [[nodiscard]] static bool is_pass1_confident_for_task(
+      double conf,
+      double u,
+      double gap,
+      size_t num_choices = 4u,
+      bool detail_verification = false) noexcept {
+    if (!is_confident(conf, u, gap)) return false;
+    const double card_min = cardinality_calibrated_threshold(0.76, num_choices);
+    if (conf < card_min) return false;
+    if (detail_verification) {
+      const double detail_min = (num_choices <= 2u) ? 0.955 : 0.935;
+      if (conf < detail_min) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] static double effective_abstain_threshold(
+      double base_thr_k4,
+      size_t num_choices = 4u,
+      bool detail_verification = false) noexcept {
+    if (base_thr_k4 <= 0.0) return 0.0;
+    double thr = cardinality_calibrated_threshold(base_thr_k4, num_choices);
+    if (detail_verification) {
+      thr = std::max(thr, (num_choices <= 2u) ? 0.895 : 0.820);
+    }
+    return std::clamp(thr, 0.0, 0.99);
+  }
+
   [[nodiscard]] static bool should_ask_human(
       int32_t visual_zoom_passes,
       double conf_final,
       double gap_final,
       double eff_abstain_thr,
-      bool pass1_pass2_disagree = false) noexcept {
+      bool pass1_pass2_disagree = false,
+      double min_gap_override = kPass2PlusMinGap,
+      double disagree_conf_override = kDisagreeConfMin) noexcept {
     if (eff_abstain_thr > 0.0 && conf_final < eff_abstain_thr) return true;
     if (visual_zoom_passes >= 2) {
-      if (gap_final < kPass2PlusMinGap) return true;
-      if (pass1_pass2_disagree && conf_final < kDisagreeConfMin) return true;
+      if (gap_final < min_gap_override) return true;
+      if (pass1_pass2_disagree && conf_final < disagree_conf_override) return true;
     }
     return false;
   }
@@ -4797,8 +5893,6 @@ struct VisualZoomEscalation {
     const double pa = std::max(duel_p_a, 1e-9);
     const double pb = std::max(duel_p_b, 1e-9);
     const double mass_prev_top2 = std::max(p_prev[idx_a] + p_prev[idx_b], 1e-9);
-    // Construct a full K-way distribution whose top-2 odds match the Zoom-2 duel while
-    // preserving the non-contender tail probabilities from Pass 1+2.
     std::vector<double> p_duel_full(p_prev.begin(), p_prev.end());
     const double dsum = pa + pb;
     p_duel_full[idx_a] = mass_prev_top2 * (pa / dsum);
@@ -4932,6 +6026,27 @@ struct VisualZoomEscalation {
       }
       return (cnt > 0u) ? static_cast<float>(acc / static_cast<double>(cnt)) : 0.0f;
     };
+
+    // Axis-preserving chart & table zoom planner: NEVER chop off X/Y axes, tick digits, or legends!
+    if (vfacts.chart.kind != ChartKind::None) {
+      const PixelRect full_raw =
+          (vfacts.chart.chart_content_bbox.x1 > vfacts.chart.chart_content_bbox.x0 &&
+           vfacts.chart.chart_content_bbox.y1 > vfacts.chart.chart_content_bbox.y0)
+              ? vfacts.chart.chart_content_bbox
+              : vfacts.geometry.foreground_bbox.value_or(PixelRect{0u, 0u, W, H});
+      const PixelRect z1 = clamp_and_pad_rect(full_raw, W, H, 0.08f);
+      const PixelRect axes_raw =
+          (vfacts.chart.plot_axes_bbox.x1 > vfacts.chart.plot_axes_bbox.x0 &&
+           vfacts.chart.plot_axes_bbox.y1 > vfacts.chart.plot_axes_bbox.y0)
+              ? vfacts.chart.plot_axes_bbox
+              : z1;
+      const PixelRect z2 = clamp_and_pad_rect(axes_raw, W, H, 0.04f);
+      plan.zoom1 = VisualZoomCropCandidate{z1, rect_area_ratio(z1, W, H), rect_energy(z1), "chart_full_frame"};
+      plan.zoom2 = VisualZoomCropCandidate{z2, rect_area_ratio(z2, W, H), rect_energy(z2), "chart_plot_axes"};
+      plan.valid = (plan.zoom1.rect.x1 > plan.zoom1.rect.x0 && plan.zoom1.rect.y1 > plan.zoom1.rect.y0 &&
+                    plan.zoom2.rect.x1 > plan.zoom2.rect.x0 && plan.zoom2.rect.y1 > plan.zoom2.rect.y0);
+      return plan;
+    }
 
     auto grow_salient_cluster = [&](uint32_t seed_tx, uint32_t seed_ty, float thr,
                                     const PixelRect* exclude_rect) -> PixelRect {
