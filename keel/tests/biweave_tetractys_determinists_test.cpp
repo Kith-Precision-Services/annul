@@ -1382,6 +1382,158 @@ void test_pass3_chart_video_and_multimodal_decision_graph() {
   std::cout << "[PASS] Pass-3 Determinists (Chart/Plot/Diagram, Pre-Resize+Sync, Windowed AST Segments, Video Motion/Cuts, Cross-Modal Decision Graph)\n";
 }
 
+void test_visual_zoom_escalation_determinist() {
+  namespace tt = kps::serve::tetractys;
+  const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
+  const std::array<uint8_t, 32> sha{};
+
+  // 1. Tiny off-center badge in a large 1024x768 blank canvas -> zoom1 MUST lock right onto it!
+  {
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = 1024u;
+    img.height = 768u;
+    img.rgb_f32.assign(static_cast<size_t>(img.width) * img.height * 3u, 0.96f);
+    // Draw a crisp high-contrast 80x48 red/black detail badge at top-right (840..920, 80..128)
+    for (uint32_t y = 80u; y < 128u; ++y) {
+      for (uint32_t x = 840u; x < 920u; ++x) {
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 3u;
+        const bool stripe = ((x + y) % 6u) < 3u;
+        img.rgb_f32[off] = stripe ? 0.90f : 0.05f;
+        img.rgb_f32[off + 1u] = 0.05f;
+        img.rgb_f32[off + 2u] = 0.05f;
+      }
+    }
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(img, 1u, 1u, sha, vcfg, 256);
+    const auto plan = tt::VisualZoomEscalation::plan_visual_zoom_crops(img, vf);
+    assert(plan.valid);
+    assert(plan.zoom1.area_ratio < 0.85f);
+    // Zoom 1 MUST contain the center of the tiny off-center badge (880, 104)!
+    assert(plan.zoom1.rect.x0 <= 880u && plan.zoom1.rect.x1 >= 880u);
+    assert(plan.zoom1.rect.y0 <= 104u && plan.zoom1.rect.y1 >= 104u);
+    // Zoom 2 must be valid and tighter (or distinct)
+    const auto crop1 = tt::VisualRoiCropper::crop(img, plan.zoom1.rect);
+    const auto crop2 = tt::VisualRoiCropper::crop(img, plan.zoom2.rect);
+    assert(crop1.width > 0u && crop1.height > 0u);
+    assert(crop2.width > 0u && crop2.height > 0u);
+  }
+
+  // 2. Two-panel image (distinct salient regions at top-left and bottom-right) -> zoom1 & zoom2 cover BOTH!
+  {
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = 800u;
+    img.height = 600u;
+    img.rgb_f32.assign(static_cast<size_t>(img.width) * img.height * 3u, 0.95f);
+    auto draw_checker = [&](uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, float r, float g, float b) {
+      for (uint32_t y = y0; y < y0 + h; ++y) {
+        for (uint32_t x = x0; x < x0 + w; ++x) {
+          const size_t off = (static_cast<size_t>(y) * img.width + x) * 3u;
+          const bool hi = (((x / 4u) + (y / 4u)) % 2u) == 0u;
+          img.rgb_f32[off] = hi ? r : 0.05f;
+          img.rgb_f32[off + 1u] = hi ? g : 0.05f;
+          img.rgb_f32[off + 2u] = hi ? b : 0.05f;
+        }
+      }
+    };
+    draw_checker(40u, 40u, 110u, 90u, 0.95f, 0.1f, 0.1f);     // top-left panel
+    draw_checker(640u, 450u, 110u, 90u, 0.1f, 0.1f, 0.95f);   // bottom-right panel
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(img, 1u, 1u, sha, vcfg, 256);
+    const auto plan = tt::VisualZoomEscalation::plan_visual_zoom_crops(img, vf);
+    assert(plan.valid);
+    assert(tt::VisualZoomEscalation::rect_iou(plan.zoom1.rect, plan.zoom2.rect) < 0.35f);
+  }
+
+  // 3. Uniform blurry/ambiguous grey fog -> valid non-empty crops + flat probs trigger ask_human!
+  {
+    kps::keel::gemma4::ImageBuffer img;
+    img.width = 512u;
+    img.height = 512u;
+    img.rgb_f32.assign(static_cast<size_t>(img.width) * img.height * 3u, 0.50f);
+    const auto vf = tt::VisualGeometryDeterminist::analyze_pre_resize(img, 1u, 1u, sha, vcfg, 256);
+    const auto plan = tt::VisualZoomEscalation::plan_visual_zoom_crops(img, vf);
+    assert(plan.valid);
+    assert(plan.zoom1.rect.x1 > plan.zoom1.rect.x0 && plan.zoom1.rect.y1 > plan.zoom1.rect.y0);
+    assert(plan.zoom2.rect.x1 > plan.zoom2.rect.x0 && plan.zoom2.rect.y1 > plan.zoom2.rect.y0);
+
+    // Clear Pass-1 fast-path check
+    const std::vector<double> p_clear = {0.92, 0.05, 0.03};
+    const auto u_clear = tt::VisualZoomEscalation::compute_uncertainty(p_clear);
+    assert(tt::VisualZoomEscalation::is_confident(u_clear.conf, u_clear.soft_nll, u_clear.gap));
+    assert(!tt::VisualZoomEscalation::should_ask_human(1, u_clear.conf, u_clear.gap, 0.0));
+
+    // Uncertain Pass 1 -> strong Zoom 1 fusion overturns ambiguity cleanly
+    const std::vector<double> p_unc = {0.42, 0.38, 0.20};
+    const auto u_unc = tt::VisualZoomEscalation::compute_uncertainty(p_unc);
+    assert(!tt::VisualZoomEscalation::is_confident(u_unc.conf, u_unc.soft_nll, u_unc.gap));
+    const std::vector<double> p_z1 = {0.03, 0.94, 0.03};
+    const auto u_z1 = tt::VisualZoomEscalation::compute_uncertainty(p_z1);
+    const auto fused = tt::VisualZoomEscalation::fuse_inverse_uncertainty(p_unc, u_unc.soft_nll, p_z1, u_z1.soft_nll);
+    const auto u_f = tt::VisualZoomEscalation::compute_uncertainty(fused);
+    assert(u_f.top1_idx == 1u);
+    assert(u_f.conf > 0.80);
+
+    // Flat after 3 passes -> honest escalation ask_human == true
+    const std::vector<double> p_flat = {0.36, 0.34, 0.30};
+    const auto u_flat = tt::VisualZoomEscalation::compute_uncertainty(p_flat);
+    assert(tt::VisualZoomEscalation::should_ask_human(
+        3, u_flat.conf, u_flat.gap, tt::VisualZoomEscalation::kDefaultAskHumanThreshold));
+    // Narrow gap (< 0.25) after >= 2 passes triggers ask_human!
+    const std::vector<double> p_tight = {0.60, 0.40};
+    const auto u_tight = tt::VisualZoomEscalation::compute_uncertainty(p_tight);
+    assert(tt::VisualZoomEscalation::should_ask_human(2, u_tight.conf, u_tight.gap, 0.50));
+    // Pass 1 vs Pass 2 top-1 disagreement triggers ask_human when conf < 0.84!
+    assert(tt::VisualZoomEscalation::should_ask_human(3, 0.80, 0.60, 0.74, /*pass1_pass2_disagree=*/true));
+    assert(!tt::VisualZoomEscalation::should_ask_human(3, 0.89, 0.78, 0.74, /*pass1_pass2_disagree=*/true));
+  }
+
+  // 4. Pure-physics Photo vs Graphic/Chart Grounding Gate (zero domain keywords!)
+  {
+    // 4a. Complex natural photograph (continuous multi-color gradient + multi-frequency texture)
+    kps::keel::gemma4::ImageBuffer photo;
+    photo.width = 256u;
+    photo.height = 192u;
+    photo.rgb_f32.resize(static_cast<size_t>(photo.width) * photo.height * 3u);
+    for (uint32_t y = 0u; y < photo.height; ++y) {
+      for (uint32_t x = 0u; x < photo.width; ++x) {
+        const float u = static_cast<float>(x) / static_cast<float>(photo.width);
+        const float v = static_cast<float>(y) / static_cast<float>(photo.height);
+        const float tex = 0.12f * std::sin(u * 29.0f + v * 17.0f) * std::cos(u * 13.0f - v * 23.0f);
+        const size_t off = (static_cast<size_t>(y) * photo.width + x) * 3u;
+        photo.rgb_f32[off] = std::clamp(0.15f + 0.70f * u + tex, 0.0f, 1.0f);
+        photo.rgb_f32[off + 1u] = std::clamp(0.20f + 0.60f * v - tex, 0.0f, 1.0f);
+        photo.rgb_f32[off + 2u] = std::clamp(0.85f - 0.55f * (u * 0.5f + v * 0.5f) + 0.5f * tex, 0.0f, 1.0f);
+      }
+    }
+    const auto vf_photo = tt::VisualGeometryDeterminist::analyze_pre_resize(photo, 1u, 1u, sha, vcfg, 256);
+    assert(vf_photo.is_natural_photo);
+    const std::string gated_photo = tt::VisualGeometryDeterminist::format_grounded_header_gated(vf_photo);
+    assert(gated_photo.find("fg_color=") == std::string::npos);
+    assert(gated_photo.find("shape=") == std::string::npos);
+    assert(gated_photo.find("[img=1/1") != std::string::npos);
+
+    // 4b. Clean flat-palette red square on blue -> NOT natural photo, keeps full grounded header!
+    kps::keel::gemma4::ImageBuffer gfx;
+    gfx.width = 256u;
+    gfx.height = 256u;
+    gfx.rgb_f32.resize(static_cast<size_t>(gfx.width) * gfx.height * 3u);
+    for (uint32_t y = 0u; y < gfx.height; ++y) {
+      for (uint32_t x = 0u; x < gfx.width; ++x) {
+        const bool in_sq = (x >= 64u && x < 192u && y >= 64u && y < 192u);
+        const size_t off = (static_cast<size_t>(y) * gfx.width + x) * 3u;
+        gfx.rgb_f32[off] = in_sq ? 0.90f : 0.10f;
+        gfx.rgb_f32[off + 1u] = in_sq ? 0.10f : 0.30f;
+        gfx.rgb_f32[off + 2u] = in_sq ? 0.10f : 0.90f;
+      }
+    }
+    const auto vf_gfx = tt::VisualGeometryDeterminist::analyze_pre_resize(gfx, 1u, 1u, sha, vcfg, 256);
+    assert(!vf_gfx.is_natural_photo);
+    const std::string gated_gfx = tt::VisualGeometryDeterminist::format_grounded_header_gated(vf_gfx);
+    assert(gated_gfx.find("fg_color=red") != std::string::npos);
+    assert(gated_gfx.find("shape=square") != std::string::npos);
+  }
+
+  std::cout << "[PASS] VisualZoomEscalation (photo-vs-graphic gate, tiny off-center ROI, 2-panel distinct crops, disagreement & ask_human)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1392,6 +1544,7 @@ int main() {
   test_pass2_audio_determinists_and_decision_graph();
   test_pass2_vision_determinists_and_decision_graph();
   test_pass3_chart_video_and_multimodal_decision_graph();
+  test_visual_zoom_escalation_determinist();
   std::cout << "ALL BIWEAVE TETRACTYS DETERMINISTS TESTS PASSED\n";
   return 0;
 }
