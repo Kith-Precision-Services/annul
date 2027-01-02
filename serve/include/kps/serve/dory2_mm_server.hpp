@@ -8498,8 +8498,11 @@ class Dory2MmServer {
             if (trimmed_raw.empty() || trimmed_raw.front() == '{') {
               utg_gate_reason = "json_state";
             } else {
+              std::unordered_set<std::string> valid_key_set(keys.begin(), keys.end());
               const auto parsed_utg =
-                  dory2_unknown_graph::parse_ordered_rules_with_options(eff_ask, pairs);
+                  (auto_ledger_clauses == 0u)
+                      ? dory2_unknown_graph::parse_ordered_rules_with_options(eff_ask, pairs)
+                      : dory2_unknown_graph::parse_ordered_rules(eff_ask, valid_key_set);
               utg_parsed_rules = parsed_utg.rules.size();
               for (const auto& r : parsed_utg.rules) {
                 if (const auto b = dory2_unknown_graph::parse_numeric_bound(r.first)) {
