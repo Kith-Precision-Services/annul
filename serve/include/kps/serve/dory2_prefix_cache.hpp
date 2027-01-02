@@ -228,9 +228,10 @@ class Dory2SlotPrefixCache {
     return s;
   }
 
-  void note_clone_prefix_hit(size_t matched_len) {
+  void note_clone_prefix_hit(size_t matched_len, bool replace_miss = false) {
     if (matched_len == 0u) return;
     std::lock_guard<std::mutex> lk(mu_);
+    if (replace_miss && prefix_misses_ > 0u) --prefix_misses_;
     ++prefix_hits_;
     prefix_tokens_saved_ += matched_len;
   }

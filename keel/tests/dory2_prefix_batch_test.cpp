@@ -1454,6 +1454,101 @@ static void test_max_prefix_match_len_and_cache_prompt_false_wall() {
   std::printf("[PASS] test_max_prefix_match_len_and_cache_prompt_false_wall\n");
 }
 
+static void test_c16_burst_d2d_prefix_coalesce_and_warm_fanout() {
+  constexpr int32_t kSlots = 16;
+  MockDory2Engine engine(kSlots);
+
+  BatchSchedulerConfig cfg{};
+  cfg.num_slots = kSlots;
+  cfg.default_loops = 4;
+  cfg.batch_wait_us = 2000;  // 2 ms coalesce window so concurrent burst lands in 1 batch
+  cfg.prefix_cache.num_slots = kSlots;
+  cfg.prefix_cache.min_prefix_tokens = 16;
+  cfg.prefix_cache.max_snapshots = 16;
+  cfg.prefix_cache.enabled = true;
+
+  Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem> batcher(engine, cfg);
+  using ReqT = Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreRequest;
+
+  const auto tmpl_pfx = make_seq(80000, 200);
+  const std::vector<int32_t> opts = {11, 22, 33};
+  const uint64_t sid = 4242ull;
+  const uint64_t sns = kps::serve::dory2::hash_scope_ns("decidebench_c16");
+
+  // 1) Cold burst of 8 concurrent tickets for the SAME template:
+  //    Phase-A coalescing MUST prefill the 200-token prefix ONCE (or at most once per batch)
+  //    and D2D-clone it to all sisters!
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    std::vector<std::thread> threads;
+    std::vector<BatchSchedulerConfig> unused;
+    std::vector<Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreResponse> resps(8);
+    std::atomic<int> ready{0};
+    for (size_t i = 0; i < 8; ++i) {
+      threads.emplace_back([&, i]() {
+        ReqT r{};
+        r.prompt_ids = concat(tmpl_pfx, make_seq(81000 + static_cast<int32_t>(i * 50), 30));
+        r.option_token_ids = opts;
+        r.loops = 4;
+        r.allow_prefix_reuse = true;
+        r.scope_id = sid;
+        r.scope_ns = sns;
+        r.hint_snapshot_at = 200u;
+        ready.fetch_add(1, std::memory_order_release);
+        while (ready.load(std::memory_order_acquire) < 8) std::this_thread::yield();
+        resps[i] = batcher.submit_score(std::move(r));
+      });
+    }
+    for (auto& t : threads) t.join();
+    size_t hits = 0;
+    for (const auto& r : resps) {
+      assert(r.ok);
+      if (r.prefix_hit && r.matched_prefix_len == 200u) ++hits;
+    }
+    const size_t prefilled = engine.total_prefill_tokens() - toks_before;
+    // Without coalescing: 8 * 230 = 1840 tokens. With coalescing: ~200 + 8*30 = 440 tokens!
+    assert(hits >= 6u);
+    assert(prefilled <= 800u);
+  }
+
+  // 2) Warm burst of 8 concurrent tickets for the SAME template (only 1 slot holds the snapshot!):
+  //    Step 1.5 warm-prefix D2D fan-out MUST clone the warm slot to all 7 sisters -> 8/8 hits!
+  {
+    const size_t toks_before = engine.total_prefill_tokens();
+    std::vector<std::thread> threads;
+    std::vector<Dory2ScoreBatcher<MockDory2Engine, MockTelemetry, MockBatchPromptItem>::ScoreResponse> resps(8);
+    std::atomic<int> ready{0};
+    for (size_t i = 0; i < 8; ++i) {
+      threads.emplace_back([&, i]() {
+        ReqT r{};
+        r.prompt_ids = concat(tmpl_pfx, make_seq(85000 + static_cast<int32_t>(i * 50), 30));
+        r.option_token_ids = opts;
+        r.loops = 4;
+        r.allow_prefix_reuse = true;
+        r.scope_id = sid;
+        r.scope_ns = sns;
+        r.hint_snapshot_at = 200u;
+        ready.fetch_add(1, std::memory_order_release);
+        while (ready.load(std::memory_order_acquire) < 8) std::this_thread::yield();
+        resps[i] = batcher.submit_score(std::move(r));
+      });
+    }
+    for (auto& t : threads) t.join();
+    size_t hits = 0;
+    for (const auto& r : resps) {
+      assert(r.ok);
+      if (r.prefix_hit && r.matched_prefix_len == 200u) ++hits;
+    }
+    const size_t prefilled = engine.total_prefill_tokens() - toks_before;
+    // All 8 tickets MUST hit the 200-token prefix -> ONLY 8 * 30 = 240 tail tokens prefilled!
+    assert(hits == 8u);
+    assert(prefilled == 240u);
+  }
+
+  batcher.stop();
+  std::printf("[PASS] test_c16_burst_d2d_prefix_coalesce_and_warm_fanout\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1472,6 +1567,7 @@ int main() {
   test_dory2_mm_prefix_cache_traps_1_and_2();
   test_shared_prefix_group_cold_snapshot_hint_and_ephemeral_evict();
   test_max_prefix_match_len_and_cache_prompt_false_wall();
+  test_c16_burst_d2d_prefix_coalesce_and_warm_fanout();
   std::printf("ALL DORY2 PREFIX & BATCH SCHEDULER TESTS PASSED\n");
   return 0;
 }
