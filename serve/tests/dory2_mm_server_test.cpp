@@ -1590,6 +1590,7 @@ void test_v3_zero_token_dials_ridge_l37_and_substrates(int phase = 0) {
   }
 
   Dory2MmServerConfig cfg = default_test_cfg();
+  cfg.eng.max_ctx = 1024;
   cfg.eng.default_loops = 1;
   cfg.default_think_tokens = 0;
   cfg.choice_perms = 1;
