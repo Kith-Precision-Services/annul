@@ -107,8 +107,11 @@ struct ZeroTokenTourneyConfig {
   double soft_nll_temp = 2.5;            // legacy Boltzmann diagnostic temp
   double raw_rival_temp = 1.25;          // v2.1: fanout-invariant rival NLL temperature (p_1 > 92% stays 1-pass)
   double escalate_soft_nll = 0.14;       // ~24-30% escalation rate; confident hits stay 1-pass!
+  double escalate_ramp_width = 0.08;     // C^1 Hermite smooth ramp [u_gate - 0.08, u_gate] (no step cliff at 0.14!)
   double wide_cyclic_min_u = 0.22;       // v2.1: calibrated u floor for Wave A wide_fanout_cyclic
   double post_cyclic_duel_nll = 0.24;    // escalate wide-K after 4-pass Weyl wave into Top-M duel
+  double post_cyclic_ramp_width = 0.08;  // C^1 Hermite smooth ramp [0.16, 0.24] after Wave A
+  double duel_disagree_temp_gain = 3.0;  // argmax-invariant Pass-1/Duel JS-divergence confidence tempering
   double top3_gap_margin = 0.85;         // include Rank #3 when z_(1) - z_(2) < 0.85
   double top4_wide_gap_margin = 0.45;    // on K >= 6, include Rank #4 when z_(2) - z_(3) < 0.45
   double kolmogorov_tail_gate = 0.11;    // K41 (r+1/2)^(-5/3) cascade tail energy trigger for M=3
@@ -819,6 +822,7 @@ template <typename T>
 struct EscalationPlan {
   bool should_escalate = false;
   bool run_quarter_cyclic_wave = false;
+  double duel_beta_scale = 1.0;
   std::vector<size_t> cyclic_shifts;
   std::vector<std::vector<size_t>> wide_permutations;
   std::vector<size_t> contender_indices;
@@ -875,6 +879,12 @@ struct EscalationPlan {
     acc += tail_sum / static_cast<double>(k - 2u);
   }
   return std::log1p(acc);
+}
+
+[[nodiscard]] inline double smoothstep_ramp(double x, double lo, double hi) noexcept {
+  if (hi <= lo) return (x >= hi) ? 1.0 : 0.0;
+  const double t = std::clamp((x - lo) / (hi - lo), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
 }
 
 [[nodiscard]] inline EscalationPlan plan_zero_token_tournament(
@@ -938,8 +948,13 @@ struct EscalationPlan {
       plan.z3_z4_flip &&
       (eff_escalate_u <= 0.0 || base_u >= std::min(cfg.min_u_for_z3_flip, eff_escalate_u + 0.08));
 
-  plan.should_escalate =
-      force_k5_cascade_c5 || (plan.soft_nll >= eff_escalate_u) || guarded_z3_flip || plan.loop_stalled;
+  const bool hard_escalate =
+      force_k5_cascade_c5 || guarded_z3_flip || plan.loop_stalled || (eff_escalate_u <= 0.0);
+  const double u_ramp_lo =
+      (eff_escalate_u <= 0.0) ? 0.0 : std::max(0.0, eff_escalate_u - cfg.escalate_ramp_width);
+  plan.duel_beta_scale =
+      hard_escalate ? 1.0 : smoothstep_ramp(plan.soft_nll, u_ramp_lo, eff_escalate_u);
+  plan.should_escalate = hard_escalate || (plan.soft_nll > u_ramp_lo);
   if (!plan.should_escalate) return plan;
 
   if (k >= cfg.wide_fanout_min_k) {
@@ -1096,7 +1111,8 @@ struct EscalationPlan {
     double beta = 0.72,
     bool has_canonical_shots = false,
     bool is_complement_cascade = false,
-    bool apply_strict_nonflip_cap = true) {
+    bool apply_strict_nonflip_cap = true,
+    double disagree_temp_gain = 3.0) {
   const size_t k = base_cal_lp.size();
   if (k == 0u || duel_perms.empty() || duel_perms.size() != duel_raw_logits.size()) {
     return softmax_vec(base_cal_lp);
@@ -1164,9 +1180,25 @@ struct EscalationPlan {
     }
   }
 
+  // Strictly argmax-invariant Pass-1 / Duel disagreement confidence tempering:
+  // Compute normalized Jensen-Shannon divergence JS(base_sub, duel_sub) / ln(2) in [0, 1].
+  // Agreements (JS ~ 0) stay confident; strong disagreements temper fused log-odds smoothly
+  // so a contested flip never claims 95%+ certainty without altering argmax.
+  const auto base_sub_p = softmax_vec(base_sub_lp);
+  const auto duel_sub_p = softmax_vec(duel_sub_lp);
+  double js_div = 0.0;
+  for (size_t j = 0; j < c_idx.size(); ++j) {
+    const double pb = std::max(base_sub_p[j], 1e-15);
+    const double pd = std::max(duel_sub_p[j], 1e-15);
+    const double pm = 0.5 * (pb + pd);
+    js_div += 0.5 * pb * std::log(pb / pm) + 0.5 * pd * std::log(pd / pm);
+  }
+  const double js_norm = std::clamp(js_div / std::log(2.0), 0.0, 1.0);
+  const double inv_t_disagree = 1.0 / (1.0 + std::max(0.0, disagree_temp_gain) * js_norm);
+
   std::vector<double> fused_sub_z(c_idx.size());
   for (size_t j = 0; j < c_idx.size(); ++j) {
-    fused_sub_z[j] = (1.0 - b_eff) * base_sub_lp[j] + b_eff * duel_sub_lp[j];
+    fused_sub_z[j] = ((1.0 - b_eff) * base_sub_lp[j] + b_eff * duel_sub_lp[j]) * inv_t_disagree;
   }
   const auto fused_sub_p = softmax_vec(fused_sub_z);
 
