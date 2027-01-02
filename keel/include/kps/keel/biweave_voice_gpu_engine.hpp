@@ -47,6 +47,7 @@ struct VoiceSynthesizeRequest {
   std::string voice = "anna";
   std::string language = "english";
   VoiceManner manner{};
+  VoiceReading reading{};
   bool apply_bright = true;
   bool apply_edges = true;
   bool apply_even = true;
@@ -336,8 +337,9 @@ class BiweaveVoiceGpuEngine {
       warm_stream = make_empty_codec_stream();
     }
 
-    // 2. Apply reading rules (`read.rs`) and split into breaths (exact `breath.rs` parity)
-    const std::string spoken_text = normalize_voice_reading(req.input, req.language);
+    // 2. Apply reading rules (`read.rs` b5c5fc2bb) and split into breaths (`breath.rs`)
+    const std::string spoken_text = normalize_voice_reading(req.input, req.language, req.reading);
+    const bool use_even = req.apply_even && req.reading.loudness;
     std::vector<VoiceBreath> breath_list;
     if (req.split_breaths) {
       breath_list = split_voice_breaths(spoken_text);
@@ -495,7 +497,7 @@ class BiweaveVoiceGpuEngine {
               }
               sent = b_frames.size();
               std::vector<float> clean = req.apply_edges ? edges.push(x_wav) : std::move(x_wav);
-              if (req.apply_even && !clean.empty()) even_cur.push(clean);
+              if (use_even && !clean.empty()) even_cur.push(clean);
               if (!ttfa_recorded && !clean.empty()) {
                 out.ttfa_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t_start)
@@ -509,7 +511,7 @@ class BiweaveVoiceGpuEngine {
           if (ended) {
             if (req.apply_edges) {
               std::vector<float> tail = edges.end(b.rest_s);
-              if (req.apply_even && !tail.empty()) even_cur.push(tail);
+              if (use_even && !tail.empty()) even_cur.push(tail);
               b_pcm.insert(b_pcm.end(), tail.begin(), tail.end());
             }
             out.frames.insert(out.frames.end(), b_frames.begin(), b_frames.end());

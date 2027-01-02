@@ -843,6 +843,14 @@ int main(int argc, char** argv) {
         if (auto it = obj.find("seed"); it != obj.end() && trim_ws(it->second) != "null") {
           vreq.manner.seed = kps::keel::native_json_wire::unsigned_integer(trim_ws(it->second), "seed");
         }
+        if (auto it = obj.find("without"); it != obj.end() && trim_ws(it->second) != "null") {
+          for (const auto rv : kps::keel::native_json_wire::array(trim_ws(it->second))) {
+            std::string rerr;
+            if (!vreq.reading.disable_rule(kps::keel::native_json_wire::string(trim_ws(rv)), rerr)) {
+              return {400, "{\"error\":{\"message\":\"" + json_esc(rerr) + "\"}}", "application/json"};
+            }
+          }
+        }
       } catch (...) {
       }
       kps::keel::biweave_voice::VoiceSynthesizeResult vres{};

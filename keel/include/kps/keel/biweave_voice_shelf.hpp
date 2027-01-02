@@ -283,7 +283,7 @@ class VoiceEven {
  public:
   static constexpr size_t kHop = kVoiceSampleRate / 100u;  // 240
   static constexpr float kLevel = 0.0891f;
-  static constexpr float kAtFirst = 30.0f;
+  static constexpr float kAtFirst = 10.0f;
   static constexpr float kAtMost = 300.0f;
   static constexpr float kTop = 0.95f;
 
@@ -657,9 +657,40 @@ struct VoiceBounds {
 };
 
 // ---------------------------------------------------------------------------
-// 2b. English Reading Rules (`read.rs` parity: names, money, dates, fractions,
-//     comma numbers) — zero regex/external deps, pure C++20.
+// 2b. Switchable Reading Rules (`read.rs` b5c5fc2bb parity + house say-it-right:
+//     names, money, dates, fractions, numbers incl. 774 tensors, roman, short,
+//     loudness) — zero external deps, pure C++20.
 // ---------------------------------------------------------------------------
+
+struct VoiceReading {
+  bool names = true;
+  bool money = true;
+  bool fractions = true;
+  bool numbers = true;
+  bool dates = true;
+  bool roman = true;
+  bool short_forms = true;
+  bool loudness = true;
+
+  [[nodiscard]] static VoiceReading plain() noexcept {
+    return VoiceReading{false, false, false, false, false, false, false, false};
+  }
+
+  [[nodiscard]] bool disable_rule(std::string_view rule, std::string& err) noexcept {
+    const std::string r = detail::trim_str(rule);
+    if (r == "names") { names = false; return true; }
+    if (r == "money") { money = false; return true; }
+    if (r == "fractions") { fractions = false; return true; }
+    if (r == "numbers") { numbers = false; return true; }
+    if (r == "dates") { dates = false; return true; }
+    if (r == "roman") { roman = false; return true; }
+    if (r == "short") { short_forms = false; return true; }
+    if (r == "loudness") { loudness = false; return true; }
+    err = "voice: unknown reading rule '" + r +
+          "' (expected one of: names, money, fractions, numbers, dates, roman, short, loudness)";
+    return false;
+  }
+};
 
 namespace reading_detail {
 
@@ -767,6 +798,12 @@ inline std::string apply_names(std::string_view t) {
       for (unsigned char c : stem) low.push_back(static_cast<char>(std::tolower(c)));
       if (low == "biweave") {
         out += "by-weave";
+        out.append(tail);
+      } else if (low == "tetractys") {
+        out += "tetraktis";
+        out.append(tail);
+      } else if (low == "nemotron") {
+        out += "nem-OH-tron";
         out.append(tail);
       } else {
         out.append(tok);
@@ -901,6 +938,32 @@ inline std::string apply_dates(std::string_view t) {
         continue;
       }
     }
+    // MM/DD/YYYY or DD/MM/YYYY (when first > 12)
+    if (at_boundary && std::isdigit(static_cast<unsigned char>(t[i]))) {
+      size_t p = i;
+      while (p < t.size() && std::isdigit(static_cast<unsigned char>(t[p]))) ++p;
+      const size_t n1 = p - i;
+      if ((n1 == 1u || n1 == 2u) && p < t.size() && t[p] == '/') {
+        const size_t b0 = p + 1u;
+        size_t q = b0;
+        while (q < t.size() && std::isdigit(static_cast<unsigned char>(t[q]))) ++q;
+        const size_t n2 = q - b0;
+        if ((n2 == 1u || n2 == 2u) && q < t.size() && t[q] == '/' &&
+            q + 5u <= t.size() && all_dig(t.substr(q + 1u, 4u)) &&
+            (q + 5u == t.size() || !is_word_ch(t[q + 5u]))) {
+          const uint64_t a = parse_u(t.substr(i, n1));
+          const uint64_t b = parse_u(t.substr(b0, n2));
+          const uint64_t y = parse_u(t.substr(q + 1u, 4u));
+          auto s = (a > 12u) ? fmt_date(static_cast<size_t>(b), a, y)
+                             : fmt_date(static_cast<size_t>(a), b, y);
+          if (s) {
+            out += *s;
+            i = q + 5u;
+            continue;
+          }
+        }
+      }
+    }
     if (at_boundary && std::isalpha(static_cast<unsigned char>(t[i]))) {
       bool matched = false;
       for (const auto& [mname, midx] : kMonthNames) {
@@ -946,24 +1009,303 @@ inline std::string apply_dates(std::string_view t) {
   return out;
 }
 
-inline std::string apply_comma_numbers(std::string_view t) {
+inline std::string apply_fractions(std::string_view t) {
+  static constexpr std::array<std::tuple<std::string_view, const char*, const char*>, 11> kMeasures = {{
+      {"tbsp", "tablespoon", "tablespoons"}, {"cups", "cup", "cups"}, {"cup", "cup", "cups"},
+      {"tsp", "teaspoon", "teaspoons"}, {"lbs", "pound", "pounds"}, {"lb", "pound", "pounds"},
+      {"oz", "ounce", "ounces"}, {"pt", "pint", "pints"}, {"qt", "quart", "quarts"},
+      {"in", "inch", "inches"}, {"mi", "mile", "miles"},
+  }};
+  auto part_words = [](uint64_t n, uint64_t d) -> std::optional<std::string> {
+    const char* name = nullptr;
+    switch (d) {
+      case 2: name = "half"; break; case 3: name = "third"; break; case 4: name = "quarter"; break;
+      case 5: name = "fifth"; break; case 6: name = "sixth"; break; case 8: name = "eighth"; break;
+      case 10: name = "tenth"; break; case 16: name = "sixteenth"; break;
+      default: return std::nullopt;
+    }
+    if (n == 0u || n >= d) return std::nullopt;
+    return cardinal(n) + " " + name + (n > 1u ? "s" : "");
+  };
+  auto parse_u = [](std::string_view s) -> uint64_t {
+    uint64_t v = 0u;
+    for (char c : s) v = v * 10u + static_cast<uint64_t>(c - '0');
+    return v;
+  };
+  auto find_meas = [&](size_t p, size_t& end_p, bool allow_in_mi) -> std::optional<std::pair<const char*, const char*>> {
+    size_t q = p;
+    if (q < t.size() && t[q] == ' ') ++q;
+    for (const auto& [abbr, sg, pl] : kMeasures) {
+      if (!allow_in_mi && (abbr == "in" || abbr == "mi" || abbr == "cup" || abbr == "cups" || abbr == "pt" || abbr == "qt")) continue;
+      if (q + abbr.size() <= t.size() && t.substr(q, abbr.size()) == abbr &&
+          (q + abbr.size() == t.size() || !is_word_ch(t[q + abbr.size()]))) {
+        end_p = q + abbr.size();
+        if (end_p < t.size() && t[end_p] == '.') ++end_p;
+        return std::make_pair(sg, pl);
+      }
+    }
+    return std::nullopt;
+  };
+
+  std::string out;
+  out.reserve(t.size() + 32u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    const bool at_b = (i == 0u || !is_word_ch(t[i - 1u]));
+    if (at_b && std::isdigit(static_cast<unsigned char>(t[i]))) {
+      // Optional whole part "W N/D" or plain "N/D"
+      size_t p = i;
+      while (p < t.size() && std::isdigit(static_cast<unsigned char>(t[p]))) ++p;
+      std::optional<uint64_t> whole;
+      size_t n_start = i, n_end = p;
+      if ((p - i) <= 3u && p < t.size() && t[p] == ' ') {
+        size_t q = p;
+        while (q < t.size() && t[q] == ' ') ++q;
+        size_t r = q;
+        while (r < t.size() && std::isdigit(static_cast<unsigned char>(t[r]))) ++r;
+        if (r > q && (r - q) <= 2u && r < t.size() && t[r] == '/') {
+          whole = parse_u(t.substr(i, p - i));
+          n_start = q;
+          n_end = r;
+        }
+      }
+      if ((n_end - n_start) <= 2u && n_end < t.size() && t[n_end] == '/') {
+        size_t d0 = n_end + 1u, d1 = d0;
+        while (d1 < t.size() && std::isdigit(static_cast<unsigned char>(t[d1]))) ++d1;
+        if (d1 > d0 && (d1 - d0) <= 2u && (d1 == t.size() || (t[d1] != '/' && !is_word_ch(t[d1])))) {
+          const uint64_t nv = parse_u(t.substr(n_start, n_end - n_start));
+          const uint64_t dv = parse_u(t.substr(d0, d1 - d0));
+          if (auto pw = part_words(nv, dv)) {
+            size_t mend = d1;
+            auto m = find_meas(d1, mend, true);
+            if (whole) {
+              const std::string pstr = (dv == 2u) ? "a half" : *pw;
+              out += cardinal(*whole) + " and " + pstr;
+              if (m) out += std::string(" ") + m->second;
+            } else if (m) {
+              const char* art = (m->first[0] == 'o' || m->first[0] == 'i') ? "an" : "a";
+              if (dv == 2u) out += std::string("half ") + art + " " + m->first;
+              else out += *pw + " of " + art + " " + m->first;
+            } else {
+              out += *pw;
+            }
+            i = m ? mend : d1;
+            continue;
+          }
+        }
+      }
+      // Plain number + short measure (tsp, tbsp, oz, lb, lbs)
+      size_t np = i;
+      while (np < t.size() && (std::isdigit(static_cast<unsigned char>(t[np])) || t[np] == '.')) ++np;
+      while (np > i && t[np - 1u] == '.') --np;
+      size_t mend = np;
+      if (auto m = find_meas(np, mend, false)) {
+        const std::string_view nsv = t.substr(i, np - i);
+        out.append(nsv);
+        out.push_back(' ');
+        out += (nsv == "1") ? m->first : m->second;
+        i = mend;
+        continue;
+      }
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+inline std::string apply_numbers(std::string_view t) {
+  std::string out;
+  out.reserve(t.size() + 32u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    const bool at_b = (i == 0u || (!is_word_ch(t[i - 1u]) && t[i - 1u] != ':' && t[i - 1u] != '.' && t[i - 1u] != '/' && t[i - 1u] != '-'));
+    if (at_b && std::isdigit(static_cast<unsigned char>(t[i]))) {
+      size_t j = i;
+      bool has_comma = false;
+      int dot_count = 0;
+      while (j < t.size() && (std::isdigit(static_cast<unsigned char>(t[j])) || t[j] == ',' || t[j] == '.')) {
+        if (t[j] == ',') has_comma = true;
+        if (t[j] == '.') ++dot_count;
+        ++j;
+      }
+      while (j > i && (t[j - 1u] == '.' || t[j - 1u] == ',')) {
+        if (t[j - 1u] == '.') --dot_count;
+        --j;
+      }
+      const bool clean_end = (j == t.size() || (!is_word_ch(t[j]) && t[j] != ':' && t[j] != '/'));
+      if (clean_end && dot_count <= 1) {
+        const std::string_view sv = t.substr(i, j - i);
+        if (has_comma) {
+          if (auto nw = number_words(sv)) {
+            out += *nw;
+            i = j;
+            continue;
+          }
+        } else if (dot_count == 0 && sv.size() >= 3u && sv.size() <= 15u && sv[0] != '0') {
+          // Plain 3+ digit integers (e.g. "774 tensors", "4096", "24000") -> cardinal,
+          // preserving 4-digit years 1900..2099 so "in 1905" / "by 2030" read as years.
+          uint64_t val = 0u;
+          for (char c : sv) val = val * 10u + static_cast<uint64_t>(c - '0');
+          const bool looks_like_year = (sv.size() == 4u && val >= 1900u && val <= 2099u);
+          if (!looks_like_year) {
+            out += cardinal(val);
+            i = j;
+            continue;
+          }
+        }
+      }
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+inline std::optional<uint64_t> roman_value(std::string_view s) {
+  if (s.empty()) return std::nullopt;
+  auto rv = [](char c) -> int64_t {
+    switch (c) {
+      case 'I': return 1; case 'V': return 5; case 'X': return 10;
+      case 'L': return 50; case 'C': return 100; default: return 0;
+    }
+  };
+  int64_t total = 0;
+  for (size_t i = 0u; i < s.size(); ++i) {
+    const int64_t cur = rv(s[i]);
+    if (cur == 0) return std::nullopt;
+    const int64_t nxt = (i + 1u < s.size()) ? rv(s[i + 1u]) : 0;
+    total += (nxt > cur) ? -cur : cur;
+  }
+  if (total <= 0) return std::nullopt;
+  uint64_t rem = static_cast<uint64_t>(total);
+  std::string back;
+  static constexpr std::array<std::pair<uint64_t, const char*>, 9> kTab = {{
+      {100, "C"}, {90, "XC"}, {50, "L"}, {40, "XL"}, {10, "X"}, {9, "IX"}, {5, "V"}, {4, "IV"}, {1, "I"},
+  }};
+  for (const auto& [v, sym] : kTab) {
+    while (rem >= v) { back += sym; rem -= v; }
+  }
+  if (back != s) return std::nullopt;
+  return static_cast<uint64_t>(total);
+}
+
+inline std::string apply_roman(std::string_view t) {
+  static constexpr std::array<std::string_view, 19> kPrefixes = {
+      "World War", "Super Bowl", "Appendix", "Chapter", "Section", "Article",
+      "Volume", "Phase", "Level", "Stage", "Scene", "Title", "Rocky", "Part",
+      "Book", "Type", "Mark", "Vol.", "Act"};
   std::string out;
   out.reserve(t.size() + 16u);
   size_t i = 0u;
   while (i < t.size()) {
-    if (std::isdigit(static_cast<unsigned char>(t[i])) && (i == 0u || !is_word_ch(t[i - 1u]))) {
-      size_t j = i;
-      bool has_comma = false;
-      while (j < t.size() && (std::isdigit(static_cast<unsigned char>(t[j])) || t[j] == ',' || t[j] == '.')) {
-        if (t[j] == ',') has_comma = true;
-        ++j;
+    const bool at_b = (i == 0u || !is_word_ch(t[i - 1u]));
+    if (at_b && std::isupper(static_cast<unsigned char>(t[i]))) {
+      bool hit = false;
+      for (std::string_view pref : kPrefixes) {
+        if (i + pref.size() < t.size() && t.substr(i, pref.size()) == pref && t[i + pref.size()] == ' ') {
+          size_t p = i + pref.size();
+          while (p < t.size() && t[p] == ' ') ++p;
+          size_t q = p;
+          while (q < t.size() && (t[q] == 'I' || t[q] == 'V' || t[q] == 'X' || t[q] == 'L' || t[q] == 'C')) ++q;
+          if (q > p && (q == t.size() || !is_word_ch(t[q]))) {
+            if (auto v = roman_value(t.substr(p, q - p))) {
+              out.append(pref);
+              out.push_back(' ');
+              out += cardinal(*v);
+              i = q;
+              hit = true;
+              break;
+            }
+          }
+        }
       }
-      while (j > i && (t[j - 1u] == '.' || t[j - 1u] == ',')) --j;
-      if (has_comma && (j == t.size() || !is_word_ch(t[j]))) {
-        if (auto nw = number_words(t.substr(i, j - i))) {
-          out += *nw;
-          i = j;
+      if (hit) continue;
+      // Capitalized name + multi-char Roman numeral (e.g. "Henry VIII" -> "Henry the eighth")
+      size_t wend = i + 1u;
+      while (wend < t.size() && std::islower(static_cast<unsigned char>(t[wend]))) ++wend;
+      if (wend > i + 1u && wend < t.size() && t[wend] == ' ') {
+        size_t p = wend;
+        while (p < t.size() && t[p] == ' ') ++p;
+        size_t q = p;
+        while (q < t.size() && (t[q] == 'I' || t[q] == 'V' || t[q] == 'X')) ++q;
+        if ((q - p) >= 2u && (q == t.size() || !is_word_ch(t[q]))) {
+          if (auto v = roman_value(t.substr(p, q - p))) {
+            out.append(t.substr(i, wend - i));
+            out += " the " + ordinal(*v);
+            i = q;
+            continue;
+          }
+        }
+      }
+    }
+    out.push_back(t[i++]);
+  }
+  return out;
+}
+
+inline std::string apply_short(std::string_view t) {
+  static constexpr std::array<std::pair<std::string_view, const char*>, 10> kDays = {{
+      {"Thurs", "Thursday"}, {"Thur", "Thursday"}, {"Tues", "Tuesday"},
+      {"Mon", "Monday"}, {"Tue", "Tuesday"}, {"Wed", "Wednesday"},
+      {"Thu", "Thursday"}, {"Fri", "Friday"}, {"Sat", "Saturday"}, {"Sun", "Sunday"},
+  }};
+  auto match_day = [&](size_t pos, size_t& end_pos) -> const char* {
+    for (const auto& [abbr, full] : kDays) {
+      if (pos + abbr.size() <= t.size() && t.substr(pos, abbr.size()) == abbr &&
+          (pos + abbr.size() == t.size() || !is_word_ch(t[pos + abbr.size()]))) {
+        end_pos = pos + abbr.size();
+        if (end_pos < t.size() && t[end_pos] == '.') ++end_pos;
+        return full;
+      }
+    }
+    return nullptr;
+  };
+  std::string out;
+  out.reserve(t.size() + 16u);
+  size_t i = 0u;
+  while (i < t.size()) {
+    const bool at_b = (i == 0u || !is_word_ch(t[i - 1u]));
+    if (at_b) {
+      // w/o and w/
+      if (i + 4u <= t.size() && t.substr(i, 4u) == "w/o ") {
+        out += "without ";
+        i += 4u;
+        continue;
+      }
+      if (i + 3u <= t.size() && t.substr(i, 3u) == "w/ ") {
+        out += "with ";
+        i += 3u;
+        continue;
+      }
+      if (i + 3u <= t.size() && t.substr(i, 3u) == "etc") {
+        size_t p = i + 3u;
+        if (p < t.size() && t[p] == '.') ++p;
+        if (p == t.size() || t[p] == ',' || t[p] == ';' || t[p] == ')' || t[p] == ' ') {
+          out += "et cetera";
+          if (p == t.size()) out.push_back('.');
+          i = p;
           continue;
+        }
+      }
+      // Day range: Mon-Fri
+      size_t d1_end = 0u;
+      if (const char* d1 = match_day(i, d1_end)) {
+        size_t p = d1_end;
+        if (p < t.size() && t[p] == ' ') ++p;
+        size_t dash_end = 0u;
+        if (p < t.size() && t[p] == '-') dash_end = p + 1u;
+        else if (p + 2u < t.size() && static_cast<uint8_t>(t[p]) == 0xE2u &&
+                 static_cast<uint8_t>(t[p + 1u]) == 0x80u && static_cast<uint8_t>(t[p + 2u]) == 0x93u) {
+          dash_end = p + 3u;
+        }
+        if (dash_end > 0u) {
+          size_t q = dash_end;
+          if (q < t.size() && t[q] == ' ') ++q;
+          size_t d2_end = 0u;
+          if (const char* d2 = match_day(q, d2_end)) {
+            out += std::string(d1) + " to " + d2;
+            i = d2_end;
+            continue;
+          }
         }
       }
     }
@@ -975,14 +1317,20 @@ inline std::string apply_comma_numbers(std::string_view t) {
 }  // namespace reading_detail
 
 [[nodiscard]] inline std::string normalize_voice_reading(
-    std::string_view text, std::string_view language = "english") {
-  std::string t = reading_detail::apply_names(text);
+    std::string_view text,
+    std::string_view language = "english",
+    const VoiceReading& cfg = VoiceReading{}) {
+  std::string t(text);
+  if (cfg.names) t = reading_detail::apply_names(t);
   std::string lang_low;
   for (unsigned char c : language) lang_low.push_back(static_cast<char>(std::tolower(c)));
   if (lang_low != "english") return t;
-  t = reading_detail::apply_money(t);
-  t = reading_detail::apply_dates(t);
-  t = reading_detail::apply_comma_numbers(t);
+  if (cfg.money) t = reading_detail::apply_money(t);
+  if (cfg.dates) t = reading_detail::apply_dates(t);
+  if (cfg.fractions) t = reading_detail::apply_fractions(t);
+  if (cfg.numbers) t = reading_detail::apply_numbers(t);
+  if (cfg.roman) t = reading_detail::apply_roman(t);
+  if (cfg.short_forms) t = reading_detail::apply_short(t);
   return t;
 }
 

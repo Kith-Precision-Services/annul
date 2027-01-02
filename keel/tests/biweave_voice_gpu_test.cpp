@@ -104,12 +104,33 @@ void test_edges_and_even() {
   assert(y1 == y2);
   assert(!y1.empty() && y1.back() == 0.0f);
 
-  std::vector<float> loud(6u * 24000u);
-  for (size_t i = 0u; i < loud.size(); ++i) loud[i] = std::sin(static_cast<float>(i) * 0.05f) * 0.8f;
-  VoiceEven ev;
-  ev.push(loud);
-  for (float v : loud) assert(std::abs(v) <= 1.0f);
-  std::cout << "[PASS] VoiceEdges & VoiceEven\n";
+  auto make_speech = [](float amp) {
+    std::vector<float> s(6u * 24000u);
+    for (size_t i = 0u; i < s.size(); ++i) {
+      s[i] = std::sin(static_cast<float>(i) * 0.05f) * amp * (((i / 4800u) % 5u == 4u) ? 0.001f : 1.0f);
+    }
+    return s;
+  };
+  auto level_db = [](std::span<const float> s) {
+    double acc = 0.0;
+    for (size_t i = 3u * 24000u; i < 3u * 24000u + 4800u; ++i) acc += static_cast<double>(s[i]) * s[i];
+    return 10.0 * std::log10(acc / 4800.0);
+  };
+  auto run_even = [](std::vector<float> s, size_t hops) {
+    VoiceEven ev;
+    const size_t step = hops * VoiceEven::kHop;
+    for (size_t off = 0u; off < s.size(); off += step) {
+      ev.push(std::span<float>(s.data() + off, std::min(step, s.size() - off)));
+    }
+    return s;
+  };
+  const auto quiet = run_even(make_speech(0.07f), 7u);
+  const auto loud = run_even(make_speech(0.20f), 7u);
+  assert(std::abs(level_db(quiet) - level_db(loud)) < 0.6);
+  assert(std::abs(level_db(loud) + 21.0) < 1.0);
+  assert(quiet == run_even(make_speech(0.07f), 31u));
+  for (float v : run_even(make_speech(1.0f), 9u)) assert(std::abs(v) <= 1.0f);
+  std::cout << "[PASS] VoiceEdges & VoiceEven (-21 dB loudness convergence & stream invariance)\n";
 }
 
 void test_reading_rules() {
@@ -117,9 +138,25 @@ void test_reading_rules() {
          "nineteen dollars and ninety-nine cents on January second, twenty twenty-seven");
   assert(normalize_voice_reading("$1.2M for Biweave on 2027-01-02") ==
          "one point two million dollars for by-weave on January second, twenty twenty-seven");
-  assert(normalize_voice_reading("We shipped 1,000,007 frames.") ==
-         "We shipped one million and seven frames.");
-  std::cout << "[PASS] normalize_voice_reading (money, dates, comma numbers, Biweave name)\n";
+  assert(normalize_voice_reading("We shipped 1,000,007 frames and 774 tensors.") ==
+         "We shipped one million and seven frames and seven hundred seventy-four tensors.");
+  assert(normalize_voice_reading("Nemotron and Tetractys run on Biweave.") ==
+         "nem-OH-tron and tetraktis run on by-weave.");
+  assert(normalize_voice_reading("In 1905 there were 300 on 04/05/2030.") ==
+         "In 1905 there were three hundred on April fifth, twenty thirty.");
+  assert(normalize_voice_reading("Add 1/2 cup of flour and 3/4 tsp of salt.") ==
+         "Add half a cup of flour and three quarters of a teaspoon of salt.");
+  assert(normalize_voice_reading("Chapter IV covers King Henry VIII and World War II.") ==
+         "Chapter four covers King Henry the eighth and World War two.");
+  assert(normalize_voice_reading("Open Mon-Fri w/ coffee, etc.") ==
+         "Open Monday to Friday with coffee, et cetera.");
+  // Per-rule switch test
+  VoiceReading r{};
+  std::string err;
+  assert(r.disable_rule("numbers", err));
+  assert(normalize_voice_reading("774 tensors on Biweave", "english", r) == "774 tensors on by-weave");
+  assert(!r.disable_rule("bogus", err));
+  std::cout << "[PASS] normalize_voice_reading (774 tensors, Nemotron/Tetractys/Biweave, dates/money/fractions/roman/short/switches)\n";
 }
 
 void test_voice_file_sha256_and_tamper() {
