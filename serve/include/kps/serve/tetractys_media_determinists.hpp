@@ -469,6 +469,11 @@ struct VisualItemFacts {
   OcrQualityFacts ocr_quality{};
   // Pass-3 chart/diagram structure telemetry (default-initialized).
   ChartStructureFacts chart{};
+  // Pure-physics graphic/chart vs complex natural-photograph gate telemetry.
+  float color_entropy_bits = 0.0f;
+  float border_uniformity = 1.0f;
+  float top3_color_bin_share = 1.0f;
+  bool is_natural_photo = false;
 };
 
 struct AcousticEventFact {
@@ -2948,7 +2953,82 @@ struct VisualGeometryDeterminist {
     out.luma_p99 = out.text_budget.luma_p99;
     out.laplacian_sharpness = out.text_budget.laplacian_sharpness;
     out.low_contrast_warning = out.text_budget.low_contrast_warning;
+    classify_natural_photo_physics(src, out);
     return out;
+  }
+
+  // Pure-physics Photo vs Graphic/Chart/Document gate (zero domain keywords).
+  // Separates flat-palette primitives, charts, tables, and clean UI/text from
+  // continuous-tone natural photographs so noisy fg_color/shape guesses never
+  // cause synthetic overconfidence on real-world photos.
+  template <typename PixelSrc>
+  static void classify_natural_photo_physics(const PixelSrc& src, VisualItemFacts& out) noexcept {
+    const uint32_t W = src.width;
+    const uint32_t H = src.height;
+    if (W == 0u || H == 0u) return;
+
+    std::array<uint32_t, 64> hist{};
+    const uint32_t sx = std::max<uint32_t>(1u, W / 96u);
+    const uint32_t sy = std::max<uint32_t>(1u, H / 96u);
+    uint32_t total = 0u;
+    for (uint32_t y = 0u; y < H; y += sy) {
+      for (uint32_t x = 0u; x < W; x += sx) {
+        const auto px = src.pixel_u8(x, y);
+        const uint32_t rb = static_cast<uint32_t>(px[0] >> 6u);
+        const uint32_t gb = static_cast<uint32_t>(px[1] >> 6u);
+        const uint32_t bb = static_cast<uint32_t>(px[2] >> 6u);
+        ++hist[(rb << 4u) | (gb << 2u) | bb];
+        ++total;
+      }
+    }
+
+    double entropy = 0.0;
+    std::array<uint32_t, 64> sorted_h = hist;
+    if (total > 0u) {
+      const double inv_tot = 1.0 / static_cast<double>(total);
+      for (uint32_t c : hist) {
+        if (c == 0u) continue;
+        const double p = static_cast<double>(c) * inv_tot;
+        entropy -= p * std::log2(p);
+      }
+      std::sort(sorted_h.begin(), sorted_h.end(), std::greater<uint32_t>());
+      const uint32_t top3 = sorted_h[0] + sorted_h[1] + sorted_h[2];
+      out.top3_color_bin_share = static_cast<float>(static_cast<double>(top3) * inv_tot);
+    }
+    out.color_entropy_bits = static_cast<float>(entropy);
+
+    const int bgr = static_cast<int>(out.color.background_rgb[0]);
+    const int bgg = static_cast<int>(out.color.background_rgb[1]);
+    const int bgb = static_cast<int>(out.color.background_rgb[2]);
+    uint32_t b_match = 0u, b_tot = 0u;
+    auto check_border = [&](uint32_t x, uint32_t y) noexcept {
+      const auto px = src.pixel_u8(x, y);
+      const int l1 = std::abs(static_cast<int>(px[0]) - bgr) +
+                     std::abs(static_cast<int>(px[1]) - bgg) +
+                     std::abs(static_cast<int>(px[2]) - bgb);
+      if (l1 <= 42) ++b_match;
+      ++b_tot;
+    };
+    const uint32_t bsx = std::max<uint32_t>(1u, W / 128u);
+    const uint32_t bsy = std::max<uint32_t>(1u, H / 128u);
+    for (uint32_t x = 0u; x < W; x += bsx) {
+      check_border(x, 0u);
+      check_border(x, H - 1u);
+    }
+    for (uint32_t y = 0u; y < H; y += bsy) {
+      check_border(0u, y);
+      check_border(W - 1u, y);
+    }
+    out.border_uniformity = (b_tot > 0u) ? static_cast<float>(b_match) / static_cast<float>(b_tot) : 0.0f;
+
+    const bool flat_graphic =
+        (out.top3_color_bin_share >= 0.68f && out.color_entropy_bits <= 2.35f);
+    const bool clean_doc_or_scan =
+        (out.border_uniformity >= 0.78f && out.text_budget.otsu_bimodal_separability >= 0.55f);
+    const bool clean_chart_or_table =
+        (out.border_uniformity >= 0.65f &&
+         (out.chart.kind != ChartKind::None || out.spatial.has_table_grid));
+    out.is_natural_photo = !(flat_graphic || clean_doc_or_scan || clean_chart_or_table);
   }
 
   // Zero-CPU pre-resize ImageBuffer entry point: computes exact Biweave smart_resize grid in O(1)
@@ -3056,6 +3136,7 @@ struct VisualGeometryDeterminist {
     out.luma_p99 = out.text_budget.luma_p99;
     out.laplacian_sharpness = out.text_budget.laplacian_sharpness;
     out.low_contrast_warning = out.text_budget.low_contrast_warning;
+    classify_natural_photo_physics(src, out);
     return out;
   }
 
@@ -3065,6 +3146,17 @@ struct VisualGeometryDeterminist {
     std::snprintf(buf, sizeof(buf), "[img=%u/%u grid=%dx%d px=%dx%d]",
                   f.index_1based, f.total_items, f.merged_h, f.merged_w, f.src_w, f.src_h);
     return std::string(buf);
+  }
+
+  // Photo-gated grounded visual header: emits full shape/color/chart/OCR facts ONLY on clean
+  // graphics, geometric primitives, charts, tables, and high-contrast documents/UI. On complex
+  // natural photographs (`is_natural_photo == true`), emits ONLY the neutral `[img=...]` tag so
+  // noisy synthetic shape/color guesses never cause LLM overconfidence.
+  [[nodiscard]] static std::string format_grounded_header_gated(const VisualItemFacts& f) {
+    if (f.is_natural_photo) {
+      return format_header(f);
+    }
+    return format_grounded_header(f);
   }
 
   // Grounded single-line visual fact header (color, shape/layout, text metrics, tight ROI, escalation tier).
@@ -4603,13 +4695,14 @@ struct VisualZoomUncertainty {
 };
 
 struct VisualZoomEscalation {
-  static constexpr double kConfidentProbMin = 0.85;
-  static constexpr double kConfidentNllMax = 0.25;
-  static constexpr double kConfidentGapMin = 0.35;
-  static constexpr double kZoom1SoloConfMin = 0.90;
-  static constexpr double kZoom1SoloNllMax = 0.18;
-  static constexpr double kDefaultAskHumanThreshold = 0.62;
-  static constexpr double kPass3MinGap = 0.15;
+  static constexpr double kConfidentProbMin = 0.88;
+  static constexpr double kConfidentNllMax = 0.20;
+  static constexpr double kConfidentGapMin = 0.45;
+  static constexpr double kZoom1SoloConfMin = 0.92;
+  static constexpr double kZoom1SoloNllMax = 0.15;
+  static constexpr double kDefaultAskHumanThreshold = 0.74;
+  static constexpr double kPass2PlusMinGap = 0.25;
+  static constexpr double kDisagreeConfMin = 0.84;
   static constexpr double kFusionPriorEps = 0.15;
 
   [[nodiscard]] static VisualZoomUncertainty compute_uncertainty(
@@ -4650,9 +4743,13 @@ struct VisualZoomEscalation {
       int32_t visual_zoom_passes,
       double conf_final,
       double gap_final,
-      double eff_abstain_thr) noexcept {
-    if (conf_final < eff_abstain_thr) return true;
-    if (visual_zoom_passes >= 3 && gap_final < kPass3MinGap) return true;
+      double eff_abstain_thr,
+      bool pass1_pass2_disagree = false) noexcept {
+    if (eff_abstain_thr > 0.0 && conf_final < eff_abstain_thr) return true;
+    if (visual_zoom_passes >= 2) {
+      if (gap_final < kPass2PlusMinGap) return true;
+      if (pass1_pass2_disagree && conf_final < kDisagreeConfMin) return true;
+    }
     return false;
   }
 

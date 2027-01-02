@@ -266,7 +266,7 @@ void print_usage(const char* argv0) {
       << "  --visual-zoom-escalation        Enable open image 3-pass zoom + ask-person escalation (default: on)\n"
       << "  --no-visual-zoom-escalation     Disable visual zoom escalation on image decisions\n"
       << "  --visual-ask-human-threshold <f64>\n"
-      << "                                  Confidence floor after >=2 zoom passes before ask_human=true (default: 0.62)\n"
+      << "                                  Confidence floor after >=2 zoom passes before ask_human=true (default: 0.74)\n"
       << "HTTP Serving Options:\n"
       << "  --serve                         Start native HttpEdge OpenAI + Multimodal + Dory API server\n"
       << "  --host <ip>                     Listen host (default: 127.0.0.1)\n"

@@ -3376,7 +3376,7 @@ class Dory2MmServer {
           }
           const auto vcfg = kps::keel::biweave_vision::BiweaveQwen4VisionConfig::ForDory2();
           const int32_t eff_max_tok =
-              (visual_zoom_crop.has_value() && visual_zoom_target_tokens > 0)
+              (visual_zoom_target_tokens > 0)
                   ? std::clamp<int32_t>(visual_zoom_target_tokens, 64, std::max<int32_t>(512, cfg_.vision_max_tokens))
                   : ((budget > 0u) ? std::min<int32_t>(cfg_.vision_max_tokens, static_cast<int32_t>(budget))
                                    : std::max<int32_t>(1, cfg_.vision_max_tokens));
@@ -3465,7 +3465,7 @@ class Dory2MmServer {
           if (out_item_headers) {
             out_item_headers->push_back(
                 cfg_.grounded_visual_facts
-                    ? kps::serve::tetractys::VisualGeometryDeterminist::format_grounded_header(vfacts)
+                    ? kps::serve::tetractys::VisualGeometryDeterminist::format_grounded_header_gated(vfacts)
                     : kps::serve::tetractys::VisualGeometryDeterminist::format_header(vfacts));
           }
         } else if (p.kind == kps::keel::dory2::MediaKind::Audio && !encoder_.audio_ready() &&
@@ -7792,6 +7792,18 @@ class Dory2MmServer {
         break;
       }
     }
+    if (has_image_media && req_visual_zoom_escalation) {
+      bool caller_set_budget = false;
+      for (uint32_t b : media.target_soft_tokens) {
+        if (b > 0u) {
+          caller_set_budget = true;
+          break;
+        }
+      }
+      if (!caller_set_budget) {
+        media.visual_zoom_target_tokens = std::min<int32_t>(cfg_.vision_max_tokens, 256);
+      }
+    }
     std::string answers_json = "{";
     bool first_ans = true;
     uint32_t max_input_tokens = 0u;
@@ -9036,6 +9048,7 @@ class Dory2MmServer {
         // Strictly gated on has_image_media (0-diff no-op on every pure-text decision!).
         int32_t visual_zoom_passes = 0;
         bool visual_zoom_ask_human = false;
+        bool visual_zoom_p1_p2_disagree = false;
         if (has_image_media && !profile_route && probs.size() == keys.size() && keys.size() >= 2u) {
           namespace vze = kps::serve::tetractys;
           visual_zoom_passes = 1;
@@ -9103,11 +9116,15 @@ class Dory2MmServer {
                   z_pairs.emplace_back(keys[i], (i < glosses.size()) ? glosses[i] : keys[i]);
                 }
 
-                // Pass 2 ("Not sure? Look closer" — Zoom 1)
+                // Pass 2 ("Not sure? Look closer" — Zoom 1: full-frame 512 high-res on whole-scene
+                // natural photos, or peak-saliency ROI crop at 512 on localized details!)
                 IngestedMediaState media_z1 = media;
-                media_z1.visual_zoom_crop = zplan.zoom1.rect;
-                media_z1.visual_zoom_target_tokens =
-                    std::min<int32_t>(512, std::max<int32_t>(cfg_.vision_max_tokens, 384));
+                const bool pass2_fullframe =
+                    vfacts_full.is_natural_photo && zplan.zoom1.area_ratio >= 0.55f;
+                if (!pass2_fullframe) {
+                  media_z1.visual_zoom_crop = zplan.zoom1.rect;
+                }
+                media_z1.visual_zoom_target_tokens = 512;
                 ChoiceRawOut z1_out;
                 int z1_st = 200;
                 std::string z1_err;
@@ -9123,24 +9140,29 @@ class Dory2MmServer {
                   for (size_t i = 0u; i < keys.size(); ++i) z1_logits[i] = z1_out.raw_logits[i] / t_cal;
                   const auto p2 = nano_mm::softmax_f64(z1_logits);
                   const auto u2 = vze::VisualZoomEscalation::compute_uncertainty(p2);
+                  visual_zoom_p1_p2_disagree = (u1.top1_idx != u2.top1_idx);
                   probs = vze::VisualZoomEscalation::fuse_inverse_uncertainty(
                       probs, u1.soft_nll, p2, u2.soft_nll);
                   const auto uf = vze::VisualZoomEscalation::compute_uncertainty(probs);
                   best_i = uf.top1_idx;
                   visual_zoom_passes = 2;
 
+                  // Disagreement escalation: if Pass 1 and Pass 2 disagree on top-1, ALWAYS look
+                  // closer again in Pass 3 even if one pass had moderate confidence!
                   const bool pass2_clear =
-                      vze::VisualZoomEscalation::is_confident(uf.conf, uf.soft_nll, uf.gap) ||
-                      vze::VisualZoomEscalation::is_zoom1_solo_confident(u2.conf, u2.soft_nll);
+                      !visual_zoom_p1_p2_disagree &&
+                      (vze::VisualZoomEscalation::is_confident(uf.conf, uf.soft_nll, uf.gap) ||
+                       vze::VisualZoomEscalation::is_zoom1_solo_confident(u2.conf, u2.soft_nll));
 
-                  // Pass 3 ("Still not sure? Look closer again" — Zoom 2 focused Top-2 duel)
+                  // Pass 3 ("Still not sure? Look closer again" — tightest high-saliency detail
+                  // crop at 512 tokens + focused Top-2 contender duel!)
                   if (!pass2_clear) {
                     const size_t top_a = uf.top1_idx;
                     const size_t top_b = uf.top2_idx;
                     std::vector<std::pair<std::string, std::string>> duel_pairs = {
                         z_pairs[top_a], z_pairs[top_b]};
                     IngestedMediaState media_z2 = media;
-                    media_z2.visual_zoom_crop = zplan.zoom2.rect;
+                    media_z2.visual_zoom_crop = pass2_fullframe ? zplan.zoom1.rect : zplan.zoom2.rect;
                     media_z2.visual_zoom_target_tokens = 512;
                     ChoiceRawOut z2_out;
                     int z2_st = 200;
@@ -9174,9 +9196,10 @@ class Dory2MmServer {
           const double eff_abstain_thr =
               q_abstain.value_or(visual_zoom_passes >= 2 ? cfg_.visual_ask_human_threshold : 0.0);
           visual_zoom_ask_human =
-              (eff_abstain_thr > 0.0 || visual_zoom_passes >= 3) &&
+              (eff_abstain_thr > 0.0 || visual_zoom_passes >= 2) &&
               vze::VisualZoomEscalation::should_ask_human(
-                  visual_zoom_passes, u_final.conf, u_final.gap, eff_abstain_thr);
+                  visual_zoom_passes, u_final.conf, u_final.gap, eff_abstain_thr,
+                  visual_zoom_p1_p2_disagree);
         }
 
         const double best_p = std::max(probs[best_i], 0.0);
