@@ -263,6 +263,10 @@ void print_usage(const char* argv0) {
       << "  --triggers <path>               Path to triggers.json substrate (outage/calm/journal)\n"
       << "  --score-trim-tilt <f64>         Optional score rubric tilt in [-10.0, 10.0]\n"
       << "  --abstain-threshold <f64>       Optional choice abstain threshold in [0.0, 1.0]\n"
+      << "  --visual-zoom-escalation        Enable open image 3-pass zoom + ask-person escalation (default: on)\n"
+      << "  --no-visual-zoom-escalation     Disable visual zoom escalation on image decisions\n"
+      << "  --visual-ask-human-threshold <f64>\n"
+      << "                                  Confidence floor after >=2 zoom passes before ask_human=true (default: 0.62)\n"
       << "HTTP Serving Options:\n"
       << "  --serve                         Start native HttpEdge OpenAI + Multimodal + Dory API server\n"
       << "  --host <ip>                     Listen host (default: 127.0.0.1)\n"
@@ -524,6 +528,17 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return false;
       }
       opts.srv.abstain_threshold = d;
+    } else if (a == "--visual-zoom-escalation") {
+      opts.srv.visual_zoom_escalation = true;
+    } else if (a == "--no-visual-zoom-escalation") {
+      opts.srv.visual_zoom_escalation = false;
+    } else if (a == "--visual-ask-human-threshold") {
+      double d = 0.0;
+      if (!parse_f64(need(), d) || d < 0.0 || d > 1.0) {
+        err = "invalid --visual-ask-human-threshold (expected float in [0.0, 1.0])";
+        return false;
+      }
+      opts.srv.visual_ask_human_threshold = d;
     } else if (a == "--max-vram-mib") {
       int32_t v = 0;
       if (!parse_i32(need(), v) || v < 512) { err = "invalid --max-vram-mib"; return false; }

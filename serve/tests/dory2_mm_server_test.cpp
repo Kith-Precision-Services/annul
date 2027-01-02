@@ -2232,6 +2232,29 @@ void test_prefix_cache_0000_intra_request_isolation_and_shared_flag() {
   std::fflush(stdout);
 }
 
+void test_visual_zoom_zero_diff_on_pure_text(TestServerFixture& fx) {
+  const std::string body_on =
+      "{\"state\":\"Invoice #42 has total $100 and is paid in full.\","
+      "\"questions\":{\"status\":{\"type\":\"choice\",\"ask\":\"Is it paid?\","
+      "\"criteria\":{\"paid\":\"Fully paid\",\"unpaid\":\"Not paid\"}}},"
+      "\"cache_prompt\":false,\"visual_zoom_escalation\":true}";
+  const std::string body_off =
+      "{\"state\":\"Invoice #42 has total $100 and is paid in full.\","
+      "\"questions\":{\"status\":{\"type\":\"choice\",\"ask\":\"Is it paid?\","
+      "\"criteria\":{\"paid\":\"Fully paid\",\"unpaid\":\"Not paid\"}}},"
+      "\"cache_prompt\":false,\"visual_zoom_escalation\":false}";
+  const auto r_on = http_post(fx.port, "/v1/systemone", body_on);
+  const auto r_off = http_post(fx.port, "/v1/systemone", body_off);
+  assert(r_on.status == 200 && r_off.status == 200);
+  // Strict zero-text-mutation law: pure text MUST be bitwise identical and omit visual_zoom_passes/ask_human!
+  assert(r_on.body == r_off.body);
+  assert(r_on.body.find("visual_zoom_passes") == std::string::npos);
+  assert(r_on.body.find("ask_human") == std::string::npos);
+  assert(r_on.body.find("escalation_action") == std::string::npos);
+  std::printf("[PASS] test_visual_zoom_zero_diff_on_pure_text\n");
+  std::fflush(stdout);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2242,6 +2265,12 @@ int main(int argc, char** argv) {
   if (filt == "prefix_cache") {
     test_prefix_cache_0000_intra_request_isolation_and_shared_flag();
     std::cout << "annul_dory2_mm_server_test (prefix_cache): PASS\n";
+    return 0;
+  }
+  if (filt == "visual_zoom") {
+    TestServerFixture fx(default_test_cfg());
+    test_visual_zoom_zero_diff_on_pure_text(fx);
+    std::cout << "annul_dory2_mm_server_test (visual_zoom): PASS\n";
     return 0;
   }
   if (filt == "core") {
@@ -2262,6 +2291,7 @@ int main(int argc, char** argv) {
       TestServerFixture fx(default_test_cfg());
       test_chat_completions_sse_and_multimodal(fx);
       test_decide_advise_systemone_decisions(fx);
+      test_visual_zoom_zero_diff_on_pure_text(fx);
     }
     test_fail_closed_auth_oversize_503_dedicated_fixture();
     std::cout << "annul_dory2_mm_server_test (organs): PASS\n";

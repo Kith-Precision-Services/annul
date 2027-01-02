@@ -4572,4 +4572,468 @@ struct MultimodalDecisionGraphDeterminist {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Open Image Determinist: VisualZoomEscalation
+// ("Not sure? Look closer, and closer again -> Still not sure? Ask a person")
+//
+// 100% domain-free pure image physics: uses roi_plan, valley-safe tiling strips,
+// Sobel gradient/stroke/contrast/foreground-deviation tile saliency, and 4-CC
+// foreground bounding boxes. Zero domain/category keywords.
+// ---------------------------------------------------------------------------
+
+struct VisualZoomCropCandidate {
+  PixelRect rect{};
+  float area_ratio = 1.0f;
+  float saliency_score = 0.0f;
+  const char* source = "center_65";
+};
+
+struct VisualZoomEscalationPlan {
+  bool valid = false;
+  VisualZoomCropCandidate zoom1{};
+  VisualZoomCropCandidate zoom2{};
+};
+
+struct VisualZoomUncertainty {
+  double conf = 0.0;
+  double gap = 0.0;
+  double soft_nll = 0.0;
+  size_t top1_idx = 0u;
+  size_t top2_idx = 0u;
+};
+
+struct VisualZoomEscalation {
+  static constexpr double kConfidentProbMin = 0.85;
+  static constexpr double kConfidentNllMax = 0.25;
+  static constexpr double kConfidentGapMin = 0.35;
+  static constexpr double kZoom1SoloConfMin = 0.90;
+  static constexpr double kZoom1SoloNllMax = 0.18;
+  static constexpr double kDefaultAskHumanThreshold = 0.62;
+  static constexpr double kPass3MinGap = 0.15;
+  static constexpr double kFusionPriorEps = 0.15;
+
+  [[nodiscard]] static VisualZoomUncertainty compute_uncertainty(
+      std::span<const double> probs,
+      std::optional<double> override_soft_nll = std::nullopt) noexcept {
+    VisualZoomUncertainty out{};
+    if (probs.empty()) return out;
+    size_t i1 = 0u;
+    for (size_t i = 1u; i < probs.size(); ++i) {
+      if (probs[i] > probs[i1]) i1 = i;
+    }
+    size_t i2 = (i1 == 0u && probs.size() > 1u) ? 1u : 0u;
+    for (size_t i = 0u; i < probs.size(); ++i) {
+      if (i == i1) continue;
+      if (probs[i] > probs[i2]) i2 = i;
+    }
+    const double p1 = std::clamp(probs[i1], 0.0, 1.0);
+    const double p2 = (probs.size() > 1u) ? std::clamp(probs[i2], 0.0, 1.0) : 0.0;
+    out.top1_idx = i1;
+    out.top2_idx = i2;
+    out.conf = p1;
+    out.gap = std::max(0.0, p1 - p2);
+    out.soft_nll = (override_soft_nll && std::isfinite(*override_soft_nll) && *override_soft_nll >= 0.0)
+                       ? *override_soft_nll
+                       : -std::log(std::max(p1, 1e-9));
+    return out;
+  }
+
+  [[nodiscard]] static bool is_confident(double conf, double u, double gap) noexcept {
+    return conf >= kConfidentProbMin && u <= kConfidentNllMax && gap >= kConfidentGapMin;
+  }
+
+  [[nodiscard]] static bool is_zoom1_solo_confident(double conf, double u) noexcept {
+    return conf >= kZoom1SoloConfMin && u <= kZoom1SoloNllMax;
+  }
+
+  [[nodiscard]] static bool should_ask_human(
+      int32_t visual_zoom_passes,
+      double conf_final,
+      double gap_final,
+      double eff_abstain_thr) noexcept {
+    if (conf_final < eff_abstain_thr) return true;
+    if (visual_zoom_passes >= 3 && gap_final < kPass3MinGap) return true;
+    return false;
+  }
+
+  [[nodiscard]] static std::vector<double> fuse_inverse_uncertainty(
+      std::span<const double> p_a,
+      double u_a,
+      std::span<const double> p_b,
+      double u_b) {
+    const size_t K = p_a.size();
+    if (K == 0u || p_b.size() != K) return std::vector<double>(p_a.begin(), p_a.end());
+    const double wa = 1.0 / (std::max(0.0, u_a) + kFusionPriorEps);
+    const double wb = 1.0 / (std::max(0.0, u_b) + kFusionPriorEps);
+    std::vector<double> z(K, 0.0);
+    double z_max = -1e300;
+    for (size_t i = 0u; i < K; ++i) {
+      const double la = std::log(std::max(p_a[i], 1e-9));
+      const double lb = std::log(std::max(p_b[i], 1e-9));
+      z[i] = (wa * la + wb * lb) / (wa + wb);
+      if (z[i] > z_max) z_max = z[i];
+    }
+    double sum = 0.0;
+    std::vector<double> out(K, 0.0);
+    for (size_t i = 0u; i < K; ++i) {
+      out[i] = std::exp(z[i] - z_max);
+      sum += out[i];
+    }
+    if (sum > 0.0) {
+      for (double& v : out) v /= sum;
+    }
+    return out;
+  }
+
+  [[nodiscard]] static std::vector<double> fuse_top2_duel(
+      std::span<const double> p_prev,
+      double u_prev,
+      size_t idx_a,
+      size_t idx_b,
+      double duel_p_a,
+      double duel_p_b,
+      double u_duel) {
+    const size_t K = p_prev.size();
+    if (K < 2u || idx_a >= K || idx_b >= K || idx_a == idx_b) {
+      return std::vector<double>(p_prev.begin(), p_prev.end());
+    }
+    const double pa = std::max(duel_p_a, 1e-9);
+    const double pb = std::max(duel_p_b, 1e-9);
+    const double mass_prev_top2 = std::max(p_prev[idx_a] + p_prev[idx_b], 1e-9);
+    // Construct a full K-way distribution whose top-2 odds match the Zoom-2 duel while
+    // preserving the non-contender tail probabilities from Pass 1+2.
+    std::vector<double> p_duel_full(p_prev.begin(), p_prev.end());
+    const double dsum = pa + pb;
+    p_duel_full[idx_a] = mass_prev_top2 * (pa / dsum);
+    p_duel_full[idx_b] = mass_prev_top2 * (pb / dsum);
+    return fuse_inverse_uncertainty(p_prev, u_prev, p_duel_full, u_duel);
+  }
+
+  [[nodiscard]] static PixelRect clamp_and_pad_rect(
+      const PixelRect& r, uint32_t W, uint32_t H, float margin_frac) noexcept {
+    if (W == 0u || H == 0u) return PixelRect{0u, 0u, 0u, 0u};
+    const uint32_t rw = (r.x1 > r.x0) ? (r.x1 - r.x0) : 1u;
+    const uint32_t rh = (r.y1 > r.y0) ? (r.y1 - r.y0) : 1u;
+    const uint32_t pad_x = static_cast<uint32_t>(std::round(static_cast<float>(rw) * margin_frac));
+    const uint32_t pad_y = static_cast<uint32_t>(std::round(static_cast<float>(rh) * margin_frac));
+    uint32_t x0 = (r.x0 > pad_x) ? (r.x0 - pad_x) : 0u;
+    uint32_t y0 = (r.y0 > pad_y) ? (r.y0 - pad_y) : 0u;
+    uint32_t x1 = std::min<uint32_t>(W, r.x1 + pad_x);
+    uint32_t y1 = std::min<uint32_t>(H, r.y1 + pad_y);
+
+    const uint32_t min_w = std::min<uint32_t>(W, std::max<uint32_t>(32u, W / 8u));
+    const uint32_t min_h = std::min<uint32_t>(H, std::max<uint32_t>(32u, H / 8u));
+    if (x1 <= x0 || (x1 - x0) < min_w) {
+      const uint32_t cx = (x0 + x1) / 2u;
+      x0 = (cx > min_w / 2u) ? (cx - min_w / 2u) : 0u;
+      x1 = std::min<uint32_t>(W, x0 + min_w);
+      if (x1 - x0 < min_w && x1 >= min_w) x0 = x1 - min_w;
+    }
+    if (y1 <= y0 || (y1 - y0) < min_h) {
+      const uint32_t cy = (y0 + y1) / 2u;
+      y0 = (cy > min_h / 2u) ? (cy - min_h / 2u) : 0u;
+      y1 = std::min<uint32_t>(H, y0 + min_h);
+      if (y1 - y0 < min_h && y1 >= min_h) y0 = y1 - min_h;
+    }
+    return PixelRect{x0, y0, x1, y1};
+  }
+
+  [[nodiscard]] static float rect_area_ratio(const PixelRect& r, uint32_t W, uint32_t H) noexcept {
+    if (W == 0u || H == 0u || r.x1 <= r.x0 || r.y1 <= r.y0) return 0.0f;
+    return static_cast<float>(static_cast<double>(r.x1 - r.x0) * static_cast<double>(r.y1 - r.y0) /
+                              (static_cast<double>(W) * static_cast<double>(H)));
+  }
+
+  [[nodiscard]] static float rect_iou(const PixelRect& a, const PixelRect& b) noexcept {
+    const uint32_t ix0 = std::max(a.x0, b.x0);
+    const uint32_t iy0 = std::max(a.y0, b.y0);
+    const uint32_t ix1 = std::min(a.x1, b.x1);
+    const uint32_t iy1 = std::min(a.y1, b.y1);
+    if (ix1 <= ix0 || iy1 <= iy0) return 0.0f;
+    const double inter = static_cast<double>(ix1 - ix0) * static_cast<double>(iy1 - iy0);
+    const double aa = (a.x1 > a.x0 && a.y1 > a.y0)
+                          ? static_cast<double>(a.x1 - a.x0) * static_cast<double>(a.y1 - a.y0)
+                          : 0.0;
+    const double ab = (b.x1 > b.x0 && b.y1 > b.y0)
+                          ? static_cast<double>(b.x1 - b.x0) * static_cast<double>(b.y1 - b.y0)
+                          : 0.0;
+    const double uni = aa + ab - inter;
+    return (uni > 0.0) ? static_cast<float>(inter / uni) : 0.0f;
+  }
+
+  // Domain-free pure-physics 2-stage crop planner (Zoom 1 + distinct Zoom 2).
+  [[nodiscard]] static VisualZoomEscalationPlan plan_visual_zoom_crops(
+      const kps::keel::gemma4::ImageBuffer& img,
+      const VisualItemFacts& vfacts) {
+    VisualZoomEscalationPlan plan{};
+    const uint32_t W = img.width;
+    const uint32_t H = img.height;
+    if (W < 4u || H < 4u ||
+        img.rgb_f32.size() < static_cast<size_t>(W) * static_cast<size_t>(H) * 3u) {
+      return plan;
+    }
+
+    // Build an 8x8 deterministic tile saliency grid combining local luminance gradient
+    // (edge/stroke density) and RGB deviation from the image background color.
+    constexpr uint32_t kGrid = 8u;
+    std::array<float, kGrid * kGrid> tile_energy{};
+    const float bg_r = static_cast<float>(vfacts.color.background_rgb[0]) / 255.0f;
+    const float bg_g = static_cast<float>(vfacts.color.background_rgb[1]) / 255.0f;
+    const float bg_b = static_cast<float>(vfacts.color.background_rgb[2]) / 255.0f;
+    const uint32_t step_x = std::max<uint32_t>(1u, W / 256u);
+    const uint32_t step_y = std::max<uint32_t>(1u, H / 256u);
+
+    auto luma_at = [&](uint32_t x, uint32_t y) noexcept -> float {
+      const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + x) * 3u;
+      return 0.2126f * img.rgb_f32[off] + 0.7152f * img.rgb_f32[off + 1u] +
+             0.0722f * img.rgb_f32[off + 2u];
+    };
+
+    for (uint32_t ty = 0u; ty < kGrid; ++ty) {
+      const uint32_t y0 = (ty * H) / kGrid;
+      const uint32_t y1 = std::max(y0 + 1u, ((ty + 1u) * H) / kGrid);
+      for (uint32_t tx = 0u; tx < kGrid; ++tx) {
+        const uint32_t x0 = (tx * W) / kGrid;
+        const uint32_t x1 = std::max(x0 + 1u, ((tx + 1u) * W) / kGrid);
+        double acc_grad = 0.0;
+        double acc_dev = 0.0;
+        uint32_t cnt = 0u;
+        for (uint32_t y = y0; y < y1; y += step_y) {
+          const uint32_t yn = std::min(H - 1u, y + step_y);
+          for (uint32_t x = x0; x < x1; x += step_x) {
+            const uint32_t xn = std::min(W - 1u, x + step_x);
+            const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(W) + x) * 3u;
+            const float r = img.rgb_f32[off];
+            const float g = img.rgb_f32[off + 1u];
+            const float b = img.rgb_f32[off + 2u];
+            const float yc = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            const float gx = std::fabs(luma_at(xn, y) - yc);
+            const float gy = std::fabs(luma_at(x, yn) - yc);
+            const float dev = std::fabs(r - bg_r) + std::fabs(g - bg_g) + std::fabs(b - bg_b);
+            acc_grad += static_cast<double>(gx + gy);
+            acc_dev += static_cast<double>(dev) * 0.35;
+            ++cnt;
+          }
+        }
+        tile_energy[ty * kGrid + tx] =
+            (cnt > 0u) ? static_cast<float>((acc_grad + acc_dev) / static_cast<double>(cnt)) : 0.0f;
+      }
+    }
+
+    auto rect_energy = [&](const PixelRect& r) noexcept -> float {
+      double acc = 0.0;
+      uint32_t cnt = 0u;
+      for (uint32_t ty = 0u; ty < kGrid; ++ty) {
+        const uint32_t cy = ((ty * 2u + 1u) * H) / (2u * kGrid);
+        if (cy < r.y0 || cy >= r.y1) continue;
+        for (uint32_t tx = 0u; tx < kGrid; ++tx) {
+          const uint32_t cx = ((tx * 2u + 1u) * W) / (2u * kGrid);
+          if (cx < r.x0 || cx >= r.x1) continue;
+          acc += static_cast<double>(tile_energy[ty * kGrid + tx]);
+          ++cnt;
+        }
+      }
+      return (cnt > 0u) ? static_cast<float>(acc / static_cast<double>(cnt)) : 0.0f;
+    };
+
+    auto grow_salient_cluster = [&](uint32_t seed_tx, uint32_t seed_ty, float thr,
+                                    const PixelRect* exclude_rect) -> PixelRect {
+      std::array<uint8_t, kGrid * kGrid> vis{};
+      std::vector<std::pair<uint32_t, uint32_t>> q;
+      q.emplace_back(seed_tx, seed_ty);
+      vis[seed_ty * kGrid + seed_tx] = 1u;
+      uint32_t min_tx = seed_tx, max_tx = seed_tx, min_ty = seed_ty, max_ty = seed_ty;
+      for (size_t qi = 0u; qi < q.size(); ++qi) {
+        const auto [cx, cy] = q[qi];
+        min_tx = std::min(min_tx, cx);
+        max_tx = std::max(max_tx, cx);
+        min_ty = std::min(min_ty, cy);
+        max_ty = std::max(max_ty, cy);
+        const int dx[4] = {-1, 1, 0, 0};
+        const int dy[4] = {0, 0, -1, 1};
+        for (int k = 0; k < 4; ++k) {
+          const int nx = static_cast<int>(cx) + dx[k];
+          const int ny = static_cast<int>(cy) + dy[k];
+          if (nx < 0 || ny < 0 || nx >= static_cast<int>(kGrid) || ny >= static_cast<int>(kGrid)) {
+            continue;
+          }
+          const uint32_t ux = static_cast<uint32_t>(nx);
+          const uint32_t uy = static_cast<uint32_t>(ny);
+          if (vis[uy * kGrid + ux]) continue;
+          if (tile_energy[uy * kGrid + ux] < thr) continue;
+          if (exclude_rect != nullptr) {
+            const uint32_t pcx = ((ux * 2u + 1u) * W) / (2u * kGrid);
+            const uint32_t pcy = ((uy * 2u + 1u) * H) / (2u * kGrid);
+            if (pcx >= exclude_rect->x0 && pcx < exclude_rect->x1 &&
+                pcy >= exclude_rect->y0 && pcy < exclude_rect->y1) {
+              continue;
+            }
+          }
+          vis[uy * kGrid + ux] = 1u;
+          q.emplace_back(ux, uy);
+        }
+      }
+      const PixelRect raw{
+          (min_tx * W) / kGrid,
+          (min_ty * H) / kGrid,
+          ((max_tx + 1u) * W) / kGrid,
+          ((max_ty + 1u) * H) / kGrid,
+      };
+      return clamp_and_pad_rect(raw, W, H, 0.15f);
+    };
+
+    float peak_e = 0.0f;
+    uint32_t peak_tx = kGrid / 2u, peak_ty = kGrid / 2u;
+    std::array<float, kGrid * kGrid> sorted_e = tile_energy;
+    for (uint32_t ty = 0u; ty < kGrid; ++ty) {
+      for (uint32_t tx = 0u; tx < kGrid; ++tx) {
+        const float e = tile_energy[ty * kGrid + tx];
+        if (e > peak_e) {
+          peak_e = e;
+          peak_tx = tx;
+          peak_ty = ty;
+        }
+      }
+    }
+    std::sort(sorted_e.begin(), sorted_e.end());
+    const float med_e = sorted_e[(kGrid * kGrid) / 2u];
+
+    // ---- Pass 2 (Zoom 1) selection ----
+    bool got_z1 = false;
+    // (a) ROI plan from VisualGeometryDeterminist when area < 0.85
+    if (vfacts.text_budget.roi_plan.has_value()) {
+      const auto& rp = *vfacts.text_budget.roi_plan;
+      const PixelRect cr = clamp_and_pad_rect(rp.crop_rect, W, H, 0.08f);
+      const float ar = rect_area_ratio(cr, W, H);
+      if (ar > 0.01f && ar < 0.85f) {
+        plan.zoom1 = VisualZoomCropCandidate{cr, ar, rect_energy(cr), "roi_plan"};
+        got_z1 = true;
+      }
+    }
+    // (b) Highest-saliency tiling strip if tiling produced strips
+    if (!got_z1 && !vfacts.tiling.strip_rects.empty()) {
+      float best_se = -1.0f;
+      PixelRect best_sr{};
+      for (const auto& sr : vfacts.tiling.strip_rects) {
+        const float ar = rect_area_ratio(sr, W, H);
+        if (ar <= 0.01f || ar >= 0.88f) continue;
+        const float se = rect_energy(sr);
+        if (se > best_se) {
+          best_se = se;
+          best_sr = sr;
+        }
+      }
+      if (best_se >= 0.0f) {
+        const PixelRect cr = clamp_and_pad_rect(best_sr, W, H, 0.05f);
+        plan.zoom1 = VisualZoomCropCandidate{cr, rect_area_ratio(cr, W, H), best_se, "tiling_strip"};
+        got_z1 = true;
+      }
+    }
+    // (c) Peak edge/stroke/contrast saliency tile cluster (expanded 15%)
+    if (!got_z1 && peak_e > 1e-4f && peak_e >= std::max(1e-4f, med_e * 1.25f)) {
+      const PixelRect cr = grow_salient_cluster(peak_tx, peak_ty, peak_e * 0.45f, nullptr);
+      const float ar = rect_area_ratio(cr, W, H);
+      if (ar > 0.01f && ar < 0.85f) {
+        plan.zoom1 = VisualZoomCropCandidate{cr, ar, peak_e, "saliency_tile"};
+        got_z1 = true;
+      }
+    }
+    // (d) Tight bounding box around 4-CC foreground components (with 15% padding)
+    if (!got_z1 && !vfacts.spatial.objects.empty()) {
+      uint32_t ux0 = W, uy0 = H, ux1 = 0u, uy1 = 0u;
+      for (const auto& obj : vfacts.spatial.objects) {
+        if (obj.bbox.x1 > obj.bbox.x0 && obj.bbox.y1 > obj.bbox.y0) {
+          ux0 = std::min(ux0, obj.bbox.x0);
+          uy0 = std::min(uy0, obj.bbox.y0);
+          ux1 = std::max(ux1, obj.bbox.x1);
+          uy1 = std::max(uy1, obj.bbox.y1);
+        }
+      }
+      if (ux1 > ux0 && uy1 > uy0) {
+        const PixelRect cr = clamp_and_pad_rect(PixelRect{ux0, uy0, ux1, uy1}, W, H, 0.15f);
+        const float ar = rect_area_ratio(cr, W, H);
+        if (ar > 0.01f && ar < 0.85f) {
+          plan.zoom1 = VisualZoomCropCandidate{cr, ar, rect_energy(cr), "fg_bbox"};
+          got_z1 = true;
+        }
+      }
+    }
+    // (e) Fallback: centered 65% crop
+    if (!got_z1) {
+      const PixelRect cr{
+          static_cast<uint32_t>(std::round(static_cast<double>(W) * 0.175)),
+          static_cast<uint32_t>(std::round(static_cast<double>(H) * 0.175)),
+          static_cast<uint32_t>(std::round(static_cast<double>(W) * 0.825)),
+          static_cast<uint32_t>(std::round(static_cast<double>(H) * 0.825)),
+      };
+      const PixelRect safe_cr = clamp_and_pad_rect(cr, W, H, 0.0f);
+      plan.zoom1 = VisualZoomCropCandidate{safe_cr, rect_area_ratio(safe_cr, W, H), rect_energy(safe_cr), "center_65"};
+    }
+
+    // ---- Pass 3 (Zoom 2) selection — distinct from Zoom 1 ----
+    bool got_z2 = false;
+    float peak2_e = 0.0f;
+    uint32_t peak2_tx = 0u, peak2_ty = 0u;
+    for (uint32_t ty = 0u; ty < kGrid; ++ty) {
+      const uint32_t cy = ((ty * 2u + 1u) * H) / (2u * kGrid);
+      for (uint32_t tx = 0u; tx < kGrid; ++tx) {
+        const uint32_t cx = ((tx * 2u + 1u) * W) / (2u * kGrid);
+        if (cx >= plan.zoom1.rect.x0 && cx < plan.zoom1.rect.x1 &&
+            cy >= plan.zoom1.rect.y0 && cy < plan.zoom1.rect.y1) {
+          continue;
+        }
+        const float e = tile_energy[ty * kGrid + tx];
+        if (e > peak2_e) {
+          peak2_e = e;
+          peak2_tx = tx;
+          peak2_ty = ty;
+        }
+      }
+    }
+    if (peak_e > 1e-4f && peak2_e >= peak_e * 0.60f) {
+      const PixelRect cr2 = grow_salient_cluster(peak2_tx, peak2_ty, peak2_e * 0.45f, &plan.zoom1.rect);
+      if (rect_iou(plan.zoom1.rect, cr2) < 0.35f) {
+        plan.zoom2 = VisualZoomCropCandidate{cr2, rect_area_ratio(cr2, W, H), peak2_e, "secondary_saliency"};
+        got_z2 = true;
+      }
+    }
+    if (!got_z2) {
+      // Tighter 50%-linear detail sub-crop inside zoom1 centered on peak edge/stroke density inside zoom1.
+      const PixelRect& r1 = plan.zoom1.rect;
+      const uint32_t w1 = std::max<uint32_t>(1u, r1.x1 - r1.x0);
+      const uint32_t h1 = std::max<uint32_t>(1u, r1.y1 - r1.y0);
+      uint32_t best_x = r1.x0 + w1 / 2u;
+      uint32_t best_y = r1.y0 + h1 / 2u;
+      float best_e = -1.0f;
+      for (uint32_t ty = 0u; ty < kGrid; ++ty) {
+        const uint32_t cy = ((ty * 2u + 1u) * H) / (2u * kGrid);
+        if (cy < r1.y0 || cy >= r1.y1) continue;
+        for (uint32_t tx = 0u; tx < kGrid; ++tx) {
+          const uint32_t cx = ((tx * 2u + 1u) * W) / (2u * kGrid);
+          if (cx < r1.x0 || cx >= r1.x1) continue;
+          if (tile_energy[ty * kGrid + tx] > best_e) {
+            best_e = tile_energy[ty * kGrid + tx];
+            best_x = cx;
+            best_y = cy;
+          }
+        }
+      }
+      const uint32_t w2 = std::max<uint32_t>(std::min<uint32_t>(W, 32u), w1 / 2u);
+      const uint32_t h2 = std::max<uint32_t>(std::min<uint32_t>(H, 32u), h1 / 2u);
+      uint32_t x0 = (best_x > w2 / 2u) ? (best_x - w2 / 2u) : 0u;
+      uint32_t y0 = (best_y > h2 / 2u) ? (best_y - h2 / 2u) : 0u;
+      x0 = std::clamp<uint32_t>(x0, r1.x0, (r1.x1 > w2) ? (r1.x1 - w2) : r1.x0);
+      y0 = std::clamp<uint32_t>(y0, r1.y0, (r1.y1 > h2) ? (r1.y1 - h2) : r1.y0);
+      const uint32_t x1 = std::min<uint32_t>(W, x0 + w2);
+      const uint32_t y1 = std::min<uint32_t>(H, y0 + h2);
+      const PixelRect cr2{x0, y0, x1, y1};
+      plan.zoom2 = VisualZoomCropCandidate{cr2, rect_area_ratio(cr2, W, H), std::max(0.0f, best_e), "tight_subcrop"};
+    }
+
+    plan.valid = (plan.zoom1.rect.x1 > plan.zoom1.rect.x0 && plan.zoom1.rect.y1 > plan.zoom1.rect.y0 &&
+                  plan.zoom2.rect.x1 > plan.zoom2.rect.x0 && plan.zoom2.rect.y1 > plan.zoom2.rect.y0);
+    return plan;
+  }
+};
+
 }  // namespace kps::serve::tetractys
