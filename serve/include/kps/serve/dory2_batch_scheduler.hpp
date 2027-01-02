@@ -142,6 +142,7 @@ struct BatchSchedulerConfig {
   int32_t default_loops = 4;
   int64_t batch_wait_us = 1000;  // Coalesce window in microseconds (0 when num_slots == 1)
   PrefixCacheConfig prefix_cache{};
+  std::function<void(int32_t)> on_slot_reaped{};  // Called after background TTL reap resets a slot
 };
 
 struct SchedulerStats {
@@ -172,6 +173,8 @@ class Dory2ScoreBatcher {
     uint64_t scope_id = 0;
     uint64_t scope_ns = 0;
     size_t hint_snapshot_at = 0;
+    size_t max_prefix_match_len = 0;
+    int32_t cache_ttl_s = 0;
     bool has_multimodal_scatter = false;
     std::vector<Dory2MediaSpanDigest> media_spans{};
     std::string tenant_scope{};
@@ -356,9 +359,17 @@ class Dory2ScoreBatcher {
 
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this]() {
-          return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
-        });
+        const bool need_ttl_tick =
+            cfg_.prefix_cache.default_ttl_s > 0 || prefix_cache_.has_active_ttl_entries();
+        if (need_ttl_tick) {
+          cv_.wait_for(lk, std::chrono::milliseconds(500), [this]() {
+            return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
+          });
+        } else {
+          cv_.wait(lk, [this]() {
+            return stopped_ || !score_queue_.empty() || !exclusive_queue_.empty();
+          });
+        }
 
         if (stopped_ && score_queue_.empty() && exclusive_queue_.empty()) {
           return;
@@ -413,6 +424,10 @@ class Dory2ScoreBatcher {
         }
       }
 
+      // Actively reap expired idle slots, GPU/RAM snapshots, Elastic KV pages, and recent
+      // prompt history even when zero new requests arrive.
+      reap_expired_idle_slots();
+
       if (!score_batch.empty()) {
         execute_score_batch(score_batch, batch_loops);
         // Fairly serve one waiting exclusive request after a score batch so
@@ -446,16 +461,20 @@ class Dory2ScoreBatcher {
     plan_inputs.reserve(n);
     for (const auto& t : batch) {
       const bool unkeyed_mm = t->req.has_multimodal_scatter && t->req.media_spans.empty();
+      const bool l37_blocks_reuse =
+          t->req.capture_l37_mean && t->req.max_prefix_match_len == 0u;
       plan_inputs.push_back(PromptPlanInput{
           std::span<const int32_t>(t->req.prompt_ids),
-          t->req.allow_prefix_reuse && !t->req.capture_l37_mean && !unkeyed_mm,
+          t->req.allow_prefix_reuse && !l37_blocks_reuse && !unkeyed_mm,
           t->req.has_multimodal_scatter,
           loops,
           std::span<const Dory2MediaSpanDigest>(t->req.media_spans),
           t->req.tenant_scope,
           t->req.scope_id,
           t->req.scope_ns,
-          t->req.hint_snapshot_at});
+          t->req.hint_snapshot_at,
+          t->req.max_prefix_match_len,
+          t->req.cache_ttl_s});
     }
 
     auto plans = prefix_cache_.plan_batch(plan_inputs, kHasSnaps);
@@ -511,16 +530,113 @@ class Dory2ScoreBatcher {
       }
     }
 
-    // Step 2: Optional Phase A — batched prefill up to shared-prefix boundary + auto-snapshot.
+    // Step 1.5: Warm-prefix GPU D2D fan-out for same-batch items sharing a strictly longer
+    // scoped prefix with an already-warm donor positioned at cur_offset[j] > cur_offset[i].
+    // Upgrades both cold misses (cur_offset == 0) AND short system-prompt hits (e.g. 44 tok)
+    // to a donor's full warm before_state template (~2,500 tok) in <0.5 ms!
+    if constexpr (HasDory2SlotClone<EngineT>) {
+      for (size_t i = 0; i < n; ++i) {
+        if (!active[i] || !plan_inputs[i].allow_prefix_reuse ||
+            !plan_inputs[i].media_spans.empty()) {
+          continue;
+        }
+        size_t max_usable =
+            batch[i]->req.prompt_ids.size() > 1u ? (batch[i]->req.prompt_ids.size() - 1u) : 0u;
+        if (plan_inputs[i].max_prefix_match_len > 0u) {
+          max_usable = std::min(max_usable, plan_inputs[i].max_prefix_match_len);
+        }
+        size_t best_j = n;
+        size_t best_len = cur_offset[i];
+        for (size_t j = 0; j < n; ++j) {
+          if (j == i || !active[j] || cur_offset[j] < cfg_.prefix_cache.min_prefix_tokens) {
+            continue;
+          }
+          if (!plan_inputs[j].allow_prefix_reuse || !plan_inputs[j].media_spans.empty()) {
+            continue;
+          }
+          if (plan_inputs[j].scope_id != plan_inputs[i].scope_id ||
+              plan_inputs[j].scope_ns != plan_inputs[i].scope_ns ||
+              plan_inputs[j].tenant_scope != plan_inputs[i].tenant_scope) {
+            continue;
+          }
+          const size_t cand_len = cur_offset[j];
+          if (cand_len > max_usable || cand_len <= best_len ||
+              cand_len > batch[j]->req.prompt_ids.size()) {
+            continue;
+          }
+          if (std::equal(batch[j]->req.prompt_ids.begin(),
+                         batch[j]->req.prompt_ids.begin() + static_cast<std::ptrdiff_t>(cand_len),
+                         batch[i]->req.prompt_ids.begin())) {
+            best_j = j;
+            best_len = cand_len;
+          }
+        }
+        if (best_j < n) {
+          std::string cerr;
+          if (engine_.clone_slot_prefix(plans[best_j].slot, plans[i].slot, cerr)) {
+            const bool was_miss = (cur_offset[i] == 0u);
+            const size_t delta_saved = best_len - cur_offset[i];
+            if (plans[i].should_save_snapshot && plans[i].save_snapshot_at <= best_len) {
+              prefix_cache_.on_snapshot_aborted(plans[i].save_snapshot_id);
+              plans[i].should_save_snapshot = false;
+            }
+            cur_offset[i] = best_len;
+            plans[i].prefix_hit = true;
+            plans[i].matched_prefix_len = best_len;
+            if (was_miss) {
+              prefix_cache_.note_clone_prefix_hit(best_len, /*replace_miss=*/true);
+            } else {
+              prefix_cache_.note_clone_prefix_hit(delta_saved, /*replace_miss=*/false);
+            }
+          }
+        }
+      }
+    }
+
+    // Step 2: Optional Phase A — batched prefill up to shared-prefix boundary + auto-snapshot,
+    // coalescing cold-burst & short-prefix-hit sisters sharing identical scoped
+    // [0..save_snapshot_at) onto 1 leader prefill + GPU D2D clone_slot_prefix.
     if constexpr (kHasSnaps) {
       std::vector<size_t> phase_a_idx;
       std::vector<BatchPromptItemT> phase_a_items;
+      std::vector<std::vector<size_t>> phase_a_followers;
       for (size_t i = 0; i < n; ++i) {
-        const auto& p = plans[i];
+        auto& p = plans[i];
         if (!active[i] || !p.should_save_snapshot || p.save_snapshot_at <= cur_offset[i]) {
           continue;
         }
+        if constexpr (HasDory2SlotClone<EngineT>) {
+          if (plan_inputs[i].allow_prefix_reuse && plan_inputs[i].media_spans.empty()) {
+            size_t coalesced_into = phase_a_idx.size();
+            for (size_t k = 0; k < phase_a_idx.size(); ++k) {
+              const size_t L = phase_a_idx[k];
+              if (!plan_inputs[L].allow_prefix_reuse || !plan_inputs[L].media_spans.empty()) {
+                continue;
+              }
+              if (plans[L].save_snapshot_at != p.save_snapshot_at ||
+                  plan_inputs[L].scope_id != plan_inputs[i].scope_id ||
+                  plan_inputs[L].scope_ns != plan_inputs[i].scope_ns ||
+                  plan_inputs[L].tenant_scope != plan_inputs[i].tenant_scope) {
+                continue;
+              }
+              if (std::equal(batch[L]->req.prompt_ids.begin(),
+                             batch[L]->req.prompt_ids.begin() +
+                                 static_cast<std::ptrdiff_t>(p.save_snapshot_at),
+                             batch[i]->req.prompt_ids.begin())) {
+                coalesced_into = k;
+                break;
+              }
+            }
+            if (coalesced_into < phase_a_idx.size()) {
+              prefix_cache_.on_snapshot_aborted(p.save_snapshot_id);
+              p.should_save_snapshot = false;
+              phase_a_followers[coalesced_into].push_back(i);
+              continue;
+            }
+          }
+        }
         phase_a_idx.push_back(i);
+        phase_a_followers.emplace_back();
         BatchPromptItemT it{};
         it.slot = p.slot;
         it.tokens = std::span<const int32_t>(batch[i]->req.prompt_ids)
@@ -537,7 +653,8 @@ class Dory2ScoreBatcher {
         std::vector<TelemetryT> dummy_tel;
         std::string perr;
         if (engine_.score_batch_prompts(phase_a_items, loops, dummy_tel, perr)) {
-          for (size_t i : phase_a_idx) {
+          for (size_t k = 0; k < phase_a_idx.size(); ++k) {
+            const size_t i = phase_a_idx[k];
             const auto& p = plans[i];
             int32_t spos = 0;
             std::string serr;
@@ -552,11 +669,29 @@ class Dory2ScoreBatcher {
                   batch[i]->req.media_spans,
                   batch[i]->req.tenant_scope,
                   batch[i]->req.scope_id,
-                  batch[i]->req.scope_ns);
+                  batch[i]->req.scope_ns,
+                  batch[i]->req.cache_ttl_s);
             } else {
               prefix_cache_.on_snapshot_aborted(p.save_snapshot_id);
             }
             cur_offset[i] = p.save_snapshot_at;
+            if constexpr (HasDory2SlotClone<EngineT>) {
+              for (size_t f : phase_a_followers[k]) {
+                std::string cerr;
+                if (engine_.clone_slot_prefix(p.slot, plans[f].slot, cerr)) {
+                  const bool was_miss = (cur_offset[f] == 0u);
+                  const size_t delta_saved = p.save_snapshot_at - cur_offset[f];
+                  cur_offset[f] = p.save_snapshot_at;
+                  plans[f].prefix_hit = true;
+                  plans[f].matched_prefix_len = p.save_snapshot_at;
+                  if (was_miss) {
+                    prefix_cache_.note_clone_prefix_hit(p.save_snapshot_at, /*replace_miss=*/true);
+                  } else {
+                    prefix_cache_.note_clone_prefix_hit(delta_saved, /*replace_miss=*/false);
+                  }
+                }
+              }
+            }
           }
         } else {
           for (size_t i : phase_a_idx) {
@@ -588,8 +723,11 @@ class Dory2ScoreBatcher {
       }
       if constexpr (requires { it.capture_l37_mean = true; }) {
         it.capture_l37_mean = batch[i]->req.capture_l37_mean;
-        it.l37_pool_start = batch[i]->req.l37_pool_start;
-        it.l37_pool_end = batch[i]->req.l37_pool_end;
+        const size_t off = cur_offset[i];
+        it.l37_pool_start =
+            (batch[i]->req.l37_pool_start >= off) ? (batch[i]->req.l37_pool_start - off) : 0u;
+        it.l37_pool_end =
+            (batch[i]->req.l37_pool_end >= off) ? (batch[i]->req.l37_pool_end - off) : 0u;
       }
       phase_b_items.push_back(it);
     }
@@ -631,7 +769,8 @@ class Dory2ScoreBatcher {
         } else {
           prefix_cache_.on_slot_committed(
               slot, batch[i]->req.prompt_ids, loops, batch[i]->req.media_spans,
-              batch[i]->req.tenant_scope, batch[i]->req.scope_id, batch[i]->req.scope_ns);
+              batch[i]->req.tenant_scope, batch[i]->req.scope_id, batch[i]->req.scope_ns,
+              batch[i]->req.cache_ttl_s);
         }
       } else {
         std::string rerr;
@@ -885,7 +1024,8 @@ class Dory2ScoreBatcher {
                 {},
                 group_tenant_scope,
                 group_scope_id,
-                group_scope_ns);
+                group_scope_ns,
+                reqs[0].cache_ttl_s);
           } else {
             prefix_cache_.on_snapshot_aborted(anchor_plan.save_snapshot_id);
           }
@@ -946,7 +1086,8 @@ class Dory2ScoreBatcher {
                   {},
                   group_tenant_scope,
                   group_scope_id,
-                  group_scope_ns);
+                  group_scope_ns,
+                  reqs[0].cache_ttl_s);
               saved = true;
             }
           }
@@ -1136,7 +1277,8 @@ class Dory2ScoreBatcher {
           if (allow_reuse) {
             prefix_cache_.on_slot_committed(
                 s, reqs[ridx].prompt_ids, group_loops, {},
-                group_tenant_scope, group_scope_id, group_scope_ns);
+                group_tenant_scope, group_scope_id, group_scope_ns,
+                reqs[ridx].cache_ttl_s);
           }
           out[ridx] = std::move(resp);
         }
@@ -1159,6 +1301,19 @@ class Dory2ScoreBatcher {
       for (int32_t wslot : worker_slots) {
         prefix_cache_.release_slot(wslot);
       }
+    }
+  }
+
+  void reap_expired_idle_slots() {
+    const auto expired = prefix_cache_.collect_expired_idle_slots(std::chrono::steady_clock::now());
+    for (int32_t s : expired) {
+      std::string rerr;
+      (void)engine_.reset_slot(s, rerr);
+      prefix_cache_.on_slot_reset(s);
+      if (cfg_.on_slot_reaped) {
+        cfg_.on_slot_reaped(s);
+      }
+      prefix_cache_.release_slot(s);
     }
   }
 

@@ -1192,6 +1192,57 @@ void test_palomar_v2_9_4_structured_json_math_and_relative_rate() {
   std::printf("[PASS] test_palomar_v2_9_4_structured_json_math_and_relative_rate\n");
 }
 
+void test_close_call_smooth_ramp_and_disagreement_tempering() {
+  using namespace kps::serve::dory2_tourney;
+  ZeroTokenTourneyConfig cfg{};
+
+  // 1. Smooth ramp continuity around u = 0.14 (no Heaviside step cliff!):
+  assert(smoothstep_ramp(0.05, 0.06, 0.14) == 0.0);
+  assert(smoothstep_ramp(0.14, 0.06, 0.14) == 1.0);
+  const double r_below = smoothstep_ramp(0.135, 0.06, 0.14);
+  const double r_above = smoothstep_ramp(0.145, 0.06, 0.14);
+  assert(r_below > 0.98 && std::abs(r_above - r_below) < 0.02);
+
+  // Confident item (u < 0.06) stays 1-pass; near-0.14 item escalates smoothly with high beta scale:
+  const std::vector<double> z_conf = {4.2, 0.0, -1.0};
+  const auto p_conf = plan_zero_token_tournament(log_softmax_vec(z_conf), z_conf, {}, 0.30, {}, cfg, 1.0);
+  assert(!p_conf.should_escalate);
+  assert(p_conf.duel_beta_scale == 0.0);
+
+  const std::vector<double> z_edge_lo = {2.45, 0.0, -1.0};  // u_raw ~ 0.133 (just below 0.14)
+  const std::vector<double> z_edge_hi = {2.35, 0.0, -1.0};  // u_raw ~ 0.144 (just above 0.14)
+  const auto p_lo = plan_zero_token_tournament(log_softmax_vec(z_edge_lo), z_edge_lo, {}, 0.30, {}, cfg, 1.0);
+  const auto p_hi = plan_zero_token_tournament(log_softmax_vec(z_edge_hi), z_edge_hi, {}, 0.30, {}, cfg, 1.0);
+  assert(p_lo.should_escalate && p_hi.should_escalate);
+  assert(std::abs(p_hi.duel_beta_scale - p_lo.duel_beta_scale) < 0.05);
+
+  // Smooth continuity across min_u_for_stall = 0.08 when cos_s3_s4 > 0.490 (no 0.079 vs 0.081 cliff!):
+  const std::vector<double> z_st_lo = {3.18, 0.0, -1.0};  // base_u ~ 0.077
+  const std::vector<double> z_st_hi = {3.10, 0.0, -1.0};  // base_u ~ 0.082
+  const auto p_st_lo = plan_zero_token_tournament(log_softmax_vec(z_st_lo), z_st_lo, {}, 0.52, {}, cfg, 0.88);
+  const auto p_st_hi = plan_zero_token_tournament(log_softmax_vec(z_st_hi), z_st_hi, {}, 0.52, {}, cfg, 0.88);
+  assert(p_st_lo.should_escalate && p_st_hi.should_escalate);
+  assert(p_st_lo.duel_beta_scale > 0.90 && std::abs(p_st_hi.duel_beta_scale - p_st_lo.duel_beta_scale) < 0.08);
+
+  // 2. Pass-1 / Duel JS-divergence confidence tempering (strictly argmax-invariant):
+  const std::vector<double> base_lp = log_softmax_vec(std::vector<double>{3.0, 0.0, -3.0});
+  const std::vector<std::vector<size_t>> perms = {{0u, 1u}, {1u, 0u}};
+  // Strong agreement stays confident (> 0.94):
+  const std::vector<std::vector<double>> agree_duel = {{3.5, 0.0}, {0.0, 3.5}};
+  const auto p_agree = fuse_contender_duel_posterior(base_lp, perms, agree_duel, 1.0, 0.72);
+  assert(p_agree[0] > 0.94);
+
+  // Strong disagreement flips argmax to idx 1 cleanly while pulling confidence from >0.93 down to <0.78:
+  const std::vector<std::vector<double>> disagree_duel = {{0.0, 5.5}, {5.5, 0.0}};
+  const auto p_untempered = fuse_contender_duel_posterior(base_lp, perms, disagree_duel, 1.0, 0.72, false, false, true, 0.0);
+  const auto p_tempered = fuse_contender_duel_posterior(base_lp, perms, disagree_duel, 1.0, 0.72, false, false, true, 3.0);
+  assert(p_untempered[1] > 0.93);
+  assert(p_tempered[1] > p_tempered[0]);  // argmax preserved!
+  assert(p_tempered[1] < 0.78 && p_tempered[1] > 0.55);  // honest close-call confidence!
+
+  std::printf("[PASS] test_close_call_smooth_ramp_and_disagreement_tempering\n");
+}
+
 int main() {
   test_palomar_v2_9_1_trade_blind_sum_sayer_and_healed_tournament();
   test_track_a_release_gate_rate_delta_and_complement_intervals();
@@ -1211,5 +1262,6 @@ int main() {
   test_palomar_v2_9_k5_causal_dag_boolean_blockers_c5_latin_and_dual_temp();
   test_palomar_v2_9_3_multishot_v283_firewall_and_zero_poison_ledger();
   test_palomar_v2_9_4_structured_json_math_and_relative_rate();
+  test_close_call_smooth_ramp_and_disagreement_tempering();
   return 0;
 }

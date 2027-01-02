@@ -692,7 +692,7 @@ struct Dory2MmServerConfig {
   int64_t batch_wait_us{1000};
   bool prefix_cache_enabled{true};
   size_t prefix_cache_min_tokens{16u};
-  size_t prefix_cache_snapshots{8u};
+  size_t prefix_cache_snapshots{16u};
   size_t http_threads{0u};  // 0 => auto min(64, max(8, num_slots * 2))
   int32_t max_request_tokens{0};  // 0 => cfg.eng.max_ctx; caps single-question prompt+gen (e.g. 32768 on 128k slots)
   int32_t slot_idle_ttl_s{0};     // 0 => off; reclaims idle slot KV pages after N seconds
@@ -2416,8 +2416,12 @@ class Dory2MmServer {
       bcfg.prefix_cache.min_prefix_tokens = cfg_.prefix_cache_min_tokens;
       bcfg.prefix_cache.enabled = cfg_.prefix_cache_enabled && (cfg_.prefix_cache_min_tokens > 0u);
       bcfg.prefix_cache.max_snapshots = cfg_.prefix_cache_snapshots;
+      bcfg.prefix_cache.default_ttl_s = cfg_.slot_idle_ttl_s;
       bcfg.prefix_cache.max_recent_prompt_tokens =
-          static_cast<size_t>(std::max<int32_t>(4096, cfg_.eng.max_ctx));
+          static_cast<size_t>(std::max<int32_t>(8192, cfg_.eng.max_ctx));
+      bcfg.on_slot_reaped = [this](int32_t s) {
+        invalidate_mm_slot_after_batch_use(s, 0);
+      };
       bcfg.prefix_cache.is_slot_pinned = [this](int32_t s) -> bool {
         std::lock_guard<std::mutex> slk(slot_mu_);
         if (s < 0 || static_cast<size_t>(s) >= slot_states_.size()) return true;
@@ -2811,6 +2815,18 @@ class Dory2MmServer {
     out_ns = std::string(root.get_str("scope_key").value_or("default"));
     out_scope.caller_id = http_req.caller_request_id.empty() ? out_ns : http_req.caller_request_id;
     out_allow_shared_cache = false;
+    if (const auto* tv = root.get("cache_ttl_s"); tv && !tv->is_null()) {
+      double num = 0.0;
+      std::string terr;
+      if (!nano_mm::parse_finite_json_f64(*tv, "cache_ttl_s", num, terr) ||
+          std::floor(num) != num || num < 1.0) {
+        out_status = 400;
+        out_err = "cache_ttl_s must be an integer >= 1";
+        return false;
+      }
+      const double capped = std::min(num, static_cast<double>(std::numeric_limits<int32_t>::max()));
+      out_scope.cache_ttl_s = static_cast<int32_t>(capped);
+    }
 
     const auto mac_hex = root.get_str("scope_mac_hex");
     if (mac_hex && !mac_hex->empty()) {
@@ -5891,6 +5907,7 @@ class Dory2MmServer {
       sreq.allow_prefix_reuse = allow_prefix_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      sreq.cache_ttl_s = scope.cache_ttl_s;
       auto sresp = score_batcher_->submit_score(std::move(sreq));
       if (!sresp.ok) {
         if (sresp.slot >= 0) invalidate_mm_slot_after_batch_use(sresp.slot, 0);
@@ -6441,6 +6458,9 @@ class Dory2MmServer {
     if (const auto* v = root.get("cache_prompt"); v && !v->is_null()) {
       out += ",\"cache_prompt\":" + serialize_json_value(*v);
     }
+    if (const auto* tv = root.get("cache_ttl_s"); tv && !tv->is_null()) {
+      out += ",\"cache_ttl_s\":" + serialize_json_value(*tv);
+    }
     if (const auto* lv = root.get("loops"); lv && !lv->is_null()) {
       out += ",\"loops\":" + serialize_json_value(*lv);
     } else if (const auto* lpv = root.get("loop_passes"); lpv && !lpv->is_null()) {
@@ -6671,6 +6691,15 @@ class Dory2MmServer {
     bool worked_example_diff{false};
     nano_mm::SandwichAskMode dory_json_preface{nano_mm::SandwichAskMode::Off};
   };
+
+  static void canonicalize_fewshot_examples(std::vector<nano_mm::FewShotExample>& examples) {
+    if (examples.size() <= 1u) return;
+    std::stable_sort(examples.begin(), examples.end(),
+                     [](const nano_mm::FewShotExample& a, const nano_mm::FewShotExample& b) {
+                       if (a.label != b.label) return a.label < b.label;
+                       return a.state < b.state;
+                     });
+  }
 
   [[nodiscard]] Wave2ReadoutParams default_wave2_readout_params() const noexcept {
     return {cfg_.choice_rev_margin,         cfg_.duel_top2_margin,
@@ -6982,20 +7011,48 @@ class Dory2MmServer {
       sreq.l37_pool_start = hcap.l37_pool_start;
       sreq.l37_pool_end = hcap.l37_pool_end;
       const bool allow_intra_cache = keeps_cache && cfg_.prefix_cache_enabled;
-      const bool eff_reuse = (allow_shared_cache || allow_intra_cache) && !hcap.capture_l37_mean;
+      const bool can_reuse_with_l37 =
+          !hcap.capture_l37_mean ||
+          (hcap.l37_pool_end > hcap.l37_pool_start &&
+           hcap.l37_pool_start >= cfg_.prefix_cache_min_tokens);
+      const bool eff_reuse = (allow_shared_cache || allow_intra_cache) && can_reuse_with_l37;
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
-      if (eff_reuse && hint_reuse_prefix && !parts.before_options.text.empty() &&
+      sreq.cache_ttl_s = scope.cache_ttl_s;
+      if (eff_reuse && hcap.capture_l37_mean) {
+        sreq.max_prefix_match_len = hcap.l37_pool_start;
+      }
+      if (eff_reuse &&
           sreq.prompt_ids.size() >= std::max<size_t>(48u, cfg_.prefix_cache_min_tokens + 16u)) {
-        const auto pfx_ids = tokenize_tracked_prompt(parts.before_options);
-        size_t lcp = 0u;
-        while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
-               pfx_ids[lcp] == seq.token_ids[lcp]) {
-          ++lcp;
+        size_t before_state_lcp = 0u;
+        if (parts.has_state && !parts.before_state.text.empty() &&
+            (!shots.empty() || !hint_reuse_prefix)) {
+          const auto pre_ids = tokenize_tracked_prompt(parts.before_state);
+          while (before_state_lcp < pre_ids.size() &&
+                 before_state_lcp < seq.token_ids.size() &&
+                 pre_ids[before_state_lcp] == seq.token_ids[before_state_lcp]) {
+            ++before_state_lcp;
+          }
         }
-        if (lcp >= cfg_.prefix_cache_min_tokens) {
-          sreq.hint_snapshot_at = lcp;
+        const size_t min_template_hint =
+            shots.empty() ? std::max<size_t>(64u, cfg_.prefix_cache_min_tokens)
+                          : cfg_.prefix_cache_min_tokens;
+        if (before_state_lcp >= min_template_hint) {
+          sreq.hint_snapshot_at = before_state_lcp;
+        } else if (hint_reuse_prefix && !parts.before_options.text.empty()) {
+          const auto pfx_ids = tokenize_tracked_prompt(parts.before_options);
+          size_t lcp = 0u;
+          while (lcp < pfx_ids.size() && lcp < seq.token_ids.size() &&
+                 pfx_ids[lcp] == seq.token_ids[lcp]) {
+            ++lcp;
+          }
+          if (lcp >= cfg_.prefix_cache_min_tokens) {
+            sreq.hint_snapshot_at = lcp;
+          }
+        }
+        if (sreq.max_prefix_match_len > 0u && sreq.hint_snapshot_at > sreq.max_prefix_match_len) {
+          sreq.hint_snapshot_at = sreq.max_prefix_match_len;
         }
       }
       auto sresp = score_batcher_->submit_score(std::move(sreq));
@@ -7172,6 +7229,7 @@ class Dory2MmServer {
       sreq.allow_prefix_reuse = eff_reuse;
       sreq.scope_id = scope.scope_id;
       sreq.scope_ns = kps::serve::dory2::hash_scope_ns(scope_ns);
+      sreq.cache_ttl_s = scope.cache_ttl_s;
       sreqs.push_back(std::move(sreq));
     }
 
@@ -7938,6 +7996,7 @@ class Dory2MmServer {
               eff_state = fs_split.target_state;
               eff_ask = fs_split.bare_ask;
               fs_shots_vec = fs_split.examples;
+              canonicalize_fewshot_examples(fs_shots_vec);
             }
           } else {
             (void)nano_mm::hoist_fewshot_examples_v3(eff_state, eff_ask);
@@ -8362,6 +8421,7 @@ class Dory2MmServer {
           std::span<const nano_mm::FewShotExample> fs_shots{};
           if (req_prompt_format == DecisionPromptFormat::DoryJson) {
             if (fs_split.found) {
+              canonicalize_fewshot_examples(fs_split.examples);
               eff_state = fs_split.target_state;
               eff_ask = fs_split.bare_ask;
               fs_shots = fs_split.examples;
@@ -8802,10 +8862,20 @@ class Dory2MmServer {
                         : (tcfg.is_complement_cascade
                                ? tcfg.cascade_post_cyclic_duel_nll
                                : std::max(tcfg.escalate_soft_nll, tcfg.post_cyclic_duel_nll));
-                const bool post_cyclic_still_uncertain = (plan.soft_nll >= eff_post_cyclic_nll);
+                const double post_cyclic_lo =
+                    (eff_post_cyclic_nll <= 0.0)
+                        ? 0.0
+                        : std::max(0.0, eff_post_cyclic_nll - tcfg.post_cyclic_ramp_width);
+                const bool post_cyclic_still_uncertain =
+                    (eff_post_cyclic_nll <= 0.0) || (plan.soft_nll > post_cyclic_lo);
                 const bool post_cyclic_margin_duel =
                     (req_w2.duel_top2_margin > 0.0) &&
                     (nano_mm::top1_top2_gap(probs) < req_w2.duel_top2_margin);
+                const double post_cyclic_beta_scale =
+                    (eff_post_cyclic_nll <= 0.0 || post_cyclic_margin_duel)
+                        ? 1.0
+                        : dory2_tourney::smoothstep_ramp(
+                              plan.soft_nll, post_cyclic_lo, eff_post_cyclic_nll);
                 const bool skip_amputated_cascade_duel =
                     wide_fanout_cyclic_applied && tcfg.preserve_full_k_on_cascade &&
                     tcfg.is_complement_cascade;
@@ -8858,14 +8928,18 @@ class Dory2MmServer {
                     total_cached_tokens += d_item.cached_tokens;
                     duel_raw_logits.push_back(d_item.raw_logits);
                   }
-                  const double eff_duel_beta =
+                  const double base_duel_beta =
                       (tcfg.is_complement_cascade && std::abs(tcfg.duel_fusion_beta - 0.72) < 1e-9)
                           ? tcfg.cascade_duel_beta
                           : tcfg.duel_fusion_beta;
+                  const double eff_duel_beta =
+                      base_duel_beta *
+                      (wide_fanout_cyclic_applied ? post_cyclic_beta_scale : plan.duel_beta_scale);
                   probs = dory2_tourney::fuse_contender_duel_posterior(
                       cal_lp, plan.duel_permutations, duel_raw_logits, t_eff,
                       eff_duel_beta, duel_shot_opts != nullptr,
-                      tcfg.is_complement_cascade, tcfg.apply_strict_nonflip_cap);
+                      tcfg.is_complement_cascade, tcfg.apply_strict_nonflip_cap,
+                      tcfg.duel_disagree_temp_gain);
                   contender_duel_applied = true;
                   contender_count = plan.contender_indices.size();
                 }
